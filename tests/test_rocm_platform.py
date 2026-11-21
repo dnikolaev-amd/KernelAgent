@@ -35,7 +35,10 @@ from kernel_perf_agent.kernel_opt.profiler.rocprof_profiler import (
     _run_rocprofv3_pmc_passes,
     profile_triton_kernel_rocm,
 )
-from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import ROCmRooflineAnalyzer
+from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import (
+    ROCmRooflineAnalyzer,
+    ROCmRooflineConfig,
+)
 from triton_kernel_agent.opt_worker_component.orchestrator.optimization_orchestrator import (
     OptimizationOrchestrator,
     _get_triton_kernel_metrics,
@@ -1141,10 +1144,6 @@ def test_roofline_wrappers_expose_early_stop():
     for _ in range(wrapper.config.convergence_rounds):
         stop, _reason = wrapper.should_stop(result)
     assert stop is True
-    # The orchestrator breaks only when both are true. ROCm leaves the flag
-    # off, so a converged multi-round run continues.
-    assert not (stop and wrapper.config.early_stop)
-
     assert NvidiaRooflineAnalyzer().config.early_stop is True
 
 
@@ -2066,11 +2065,11 @@ def test_memory_sol_is_traffic_divided_by_peak():
         }
     )
     assert slow.memory_sol_pct == pytest.approx(33.77, abs=0.01)
-    assert slow.efficiency_pct == slow.memory_sol_pct
+    assert slow.efficiency_pct == 0.0
     assert slow.compute_sol_pct == 0.0
     assert slow.compute_sol_measured is False
     assert slow.at_roofline is False
-    assert slow.bottleneck == "memory"
+    assert slow.bottleneck == "unknown"
     from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import (
         format_rocm_roofline_summary,
     )
@@ -2097,9 +2096,13 @@ def test_memory_sol_is_traffic_divided_by_peak():
             "peak_memory_bw_gbps": 5300,
         }
     )
-    assert saturated.at_roofline is True
+    assert saturated.at_roofline is False
+    assert saturated.bottleneck == "unknown"
+    assert saturated.memory_sol_measured is True
     saturated_summary = format_rocm_roofline_summary(saturated)
-    assert "Status: AT ROOFLINE" in saturated_summary
+    assert "Status: AT ROOFLINE" not in saturated_summary
+    assert "Memory SOL:" in saturated_summary
+    assert "SOL Efficiency:" not in saturated_summary
     assert "heuristic" not in saturated_summary
 
     mix_only = analyzer.analyze(
@@ -2147,6 +2150,7 @@ def test_memory_sol_is_traffic_divided_by_peak():
     assert "Efficiency:" not in roofline_section
     assert "Memory SOL:" not in roofline_section
     assert "Compute SOL:" not in roofline_section
+    assert "At Roofline:" not in roofline_section
 
     attempt = SimpleNamespace(
         round_num=1,
@@ -2190,6 +2194,7 @@ def test_memory_sol_is_traffic_divided_by_peak():
     assert "Compute SOL: 70.0%" in nvidia_section
     assert "Memory SOL: 20.0%" in nvidia_section
     assert "Efficiency: 70.0%" in nvidia_section
+    assert "At Roofline: No" in nvidia_section
 
     supplied = analyzer.analyze(
         ncu_metrics={"compute_sol_pct": 70.0, "memory_sol_pct": 20.0}
@@ -2199,6 +2204,49 @@ def test_memory_sol_is_traffic_divided_by_peak():
     supplied_summary = format_rocm_roofline_summary(supplied)
     assert "Memory SOL:" in supplied_summary
     assert "traffic / peak bandwidth" not in supplied_summary
+
+
+def test_memory_only_result_does_not_show_or_use_efficiency():
+    from jinja2 import Environment, FileSystemLoader
+
+    saturated_metrics = {
+        "fetch_size_kb": 4194304,
+        "duration_ms": 0.4,
+        "peak_memory_bw_gbps": 5300,
+    }
+    analyzer = ROCmRooflineAnalyzer(
+        config=ROCmRooflineConfig(early_stop=True, convergence_rounds=2)
+    )
+    saturated = analyzer.analyze(ncu_metrics=saturated_metrics)
+    assert saturated.memory_sol_pct == 100.0
+    assert saturated.compute_sol_measured is False
+
+    for _ in range(5):
+        stop, _reason = analyzer.should_stop(saturated)
+        assert stop is False
+
+    env = Environment(loader=FileSystemLoader("triton_kernel_agent/templates"))
+    bottleneck = SimpleNamespace(
+        category="memory",
+        summary="s",
+        reasoning="r",
+        root_cause=SimpleNamespace(cause="c", evidence=[]),
+        recommended_fix=SimpleNamespace(fix="f", rationale=""),
+    )
+    prompt = env.get_template("kernel_optimization.j2").render(
+        pytorch_baseline_ms=1.0,
+        roofline=saturated.to_dict(),
+        kernel_code="pass",
+        bottleneck=bottleneck,
+        problem_description="p",
+    )
+    section = prompt.split("## ROOFLINE ANALYSIS")[1].split("## BOTTLENECK")[0]
+    assert "Primary Bottleneck: UNKNOWN" in section
+    assert "Memory SOL: 100.0%" in section
+    assert "Compute SOL:" not in section
+    assert "Efficiency:" not in section
+    assert "Headroom:" not in section
+    assert "At Roofline:" not in section
 
 
 def test_vendor_runners_share_the_process_pool(tmp_path):

@@ -20,6 +20,8 @@ Memory SOL is the profiled traffic, ``(FETCH_SIZE + WRITE_SIZE) / duration``,
 divided by ``peak_memory_bw_gbps``. VALU and VMEM shares of the counted
 instructions stay on ``valu_utilization_pct`` and ``memory_bound_pct``.
 They are not percent of peak and are not the efficiency number.
+A profile that has no ``compute_sol_pct`` is ``unknown``: memory SOL stays
+in the result, and it does not set efficiency or the roofline flag.
 
 The result uses the same fields as
 :class:`kernel_perf_agent.kernel_opt.roofline.ncu_roofline.RooflineAnalyzer`
@@ -166,8 +168,10 @@ class ROCmRooflineAnalyzer:
                 "bandwidth, not the VMEM instruction share."
             )
 
-        if compute_measured or memory_measured:
-            efficiency = max(compute_sol, memory_sol)
+        if compute_measured:
+            efficiency = compute_sol
+            if memory_measured:
+                efficiency = max(compute_sol, memory_sol)
             bottleneck = self._classify_bottleneck(
                 compute_sol,
                 memory_sol,
@@ -176,8 +180,9 @@ class ROCmRooflineAnalyzer:
             )
             at_roofline = efficiency >= self.config.threshold_pct
         else:
-            # Zeros are placeholders, not a measurement. NCU uses "unknown"
-            # when both SOL keys are missing.
+            # Memory SOL is still reported. It is not a substitute for the
+            # missing compute side, so it does not set efficiency or the
+            # roofline flag. NCU uses "unknown" when compute SOL is missing.
             efficiency = 0.0
             bottleneck = "unknown"
             at_roofline = False
@@ -209,8 +214,9 @@ class ROCmRooflineAnalyzer:
     ) -> str:
         """Classify from the SOL sides that were measured.
 
-        An unmeasured side is stored as 0 for the formatters. That 0 is not
-        a percent of peak, so it does not count toward underutilized.
+        Called only when compute SOL was measured. An unmeasured memory
+        side is stored as 0 for the formatters. That 0 is not a percent of
+        peak, so it does not count toward underutilized.
         """
         threshold = self.config.underutilized_threshold
         if (
@@ -239,6 +245,8 @@ class ROCmRooflineAnalyzer:
         Returns:
             ``(should_stop, reason)`` tuple.
         """
+        if not result.compute_sol_measured:
+            return False, ""
         self._efficiency_history.append(result.efficiency_pct)
 
         if self.config.early_stop and result.at_roofline:
@@ -307,12 +315,11 @@ def with_peak_bandwidth(
 
 def format_rocm_roofline_summary(result: ROCmRooflineResult) -> str:
     """Format a human-readable summary of ROCm roofline analysis."""
-    either_measured = result.compute_sol_measured or result.memory_sol_measured
     lines = [
         "=== ROCm Roofline Analysis (rocprof counters) ===",
         *(
             [f"SOL Efficiency: {result.efficiency_pct:.1f}%"]
-            if either_measured
+            if result.compute_sol_measured
             else []
         ),
         *(
@@ -342,7 +349,7 @@ def format_rocm_roofline_summary(result: ROCmRooflineResult) -> str:
 
     if result.at_roofline:
         lines.append("Status: AT ROOFLINE")
-    elif either_measured:
+    elif result.compute_sol_measured:
         lines.append(f"Headroom: {result.headroom_pct:.1f}%")
 
     if result.warnings:

@@ -85,8 +85,7 @@ Analyze the NCU metrics and identify {num_bottlenecks} performance bottleneck(s)
 
 ## Roofline Analysis
 - Bottleneck: {roofline_bottleneck}
-{compute_sol_line}{memory_sol_line}{efficiency_line}{headroom_line}- At Roofline: {at_roofline}
-- Tensor Cores: {uses_tc}
+{compute_sol_line}{memory_sol_line}{efficiency_line}{headroom_line}{at_roofline_line}- Tensor Cores: {uses_tc}
 - Warnings: {roofline_warnings}
 
 ## NCU Metrics
@@ -246,14 +245,15 @@ def build_bottleneck_prompt(
     memory_sol_line = ""
     if getattr(roofline, "memory_sol_measured", True):
         memory_sol_line = f"- Memory SOL: {roofline.memory_sol_pct:.1f}%\n"
-    either_measured = getattr(roofline, "compute_sol_measured", True) or getattr(
-        roofline, "memory_sol_measured", True
-    )
     efficiency_line = ""
     headroom_line = ""
-    if either_measured:
+    at_roofline_line = ""
+    if getattr(roofline, "compute_sol_measured", True):
         efficiency_line = f"- Efficiency: {roofline.efficiency_pct:.1f}%\n"
         headroom_line = f"- Headroom: {roofline.headroom_pct:.1f}%\n"
+        at_roofline_line = (
+            "- At Roofline: " + ("Yes" if roofline.at_roofline else "No") + "\n"
+        )
     return BOTTLENECK_PROMPT.format(
         num_bottlenecks=num_bottlenecks,
         num_causes=num_causes,
@@ -264,7 +264,7 @@ def build_bottleneck_prompt(
         memory_sol_line=memory_sol_line,
         efficiency_line=efficiency_line,
         headroom_line=headroom_line,
-        at_roofline="Yes" if roofline.at_roofline else "No",
+        at_roofline_line=at_roofline_line,
         uses_tc="Yes" if roofline.uses_tensor_cores else "No",
         roofline_warnings="; ".join(roofline.warnings) or "None",
         ncu_metrics=_format_ncu_metrics(ncu_metrics),

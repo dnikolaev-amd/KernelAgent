@@ -308,6 +308,8 @@ def _sol_log_clause(result: Any) -> str:
     )
     if not sol_text:
         return "SOL not measured"
+    if not getattr(result, "compute_sol_measured", True):
+        return f"{result.bottleneck}, {sol_text}"
     return (
         f"{result.bottleneck}-bound, {result.efficiency_pct:.1f}% SOL ({sol_text})"
     )
@@ -960,19 +962,24 @@ class OptimizationOrchestrator:
             bottleneck = baseline_metrics.get("bottleneck", "unknown")
             compute_sol = baseline_metrics.get("compute_sol_pct", 0.0) or 0.0
             memory_sol = baseline_metrics.get("memory_sol_pct", 0.0) or 0.0
+            compute_measured = bool(
+                baseline_metrics.get("compute_sol_measured", True)
+            )
             sol_text = _sol_details(
                 compute_sol,
                 memory_sol,
-                bool(baseline_metrics.get("compute_sol_measured", True)),
+                compute_measured,
                 bool(baseline_metrics.get("memory_sol_measured", True)),
             )
-            if sol_text:
+            if not sol_text:
+                self.logger.info("📊 Baseline SOL: not measured")
+            elif not compute_measured:
+                self.logger.info(f"📊 Baseline SOL: {bottleneck}, {sol_text}")
+            else:
                 self.logger.info(
                     f"📊 Baseline SOL: {baseline_sol:.1f}% "
                     f"({bottleneck}-bound, {sol_text})"
                 )
-            else:
-                self.logger.info("📊 Baseline SOL: not measured")
 
         # PyTorch baseline
         if self.pytorch_baseline_time is not None:
