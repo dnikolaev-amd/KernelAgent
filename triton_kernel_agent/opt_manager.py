@@ -158,33 +158,51 @@ def _amd_smi_hip_ids() -> list[int] | None:
     return []
 
 
-def _nvidia_gpu_ids() -> list[int]:
-    """NVIDIA indexes from ``nvidia-smi``, narrowed by ``CUDA_VISIBLE_DEVICES``.
+def _cuda_visible_ids() -> list[int] | None:
+    """Indexes from ``CUDA_VISIBLE_DEVICES``.
 
-    An empty ``CUDA_VISIBLE_DEVICES`` disables NVIDIA and does not call
-    ``nvidia-smi``. A non-empty value is the index list only when
-    ``nvidia-smi`` lists a GPU. The variable alone does not mean the
-    machine has an NVIDIA GPU.
+    ``None`` means the variable is unset or not an integer list. An empty
+    value is an empty list and disables NVIDIA.
     """
     import os
 
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if cvd is not None and not cvd.strip():
+    if cvd is None:
+        return None
+    if not cvd.strip():
         return []
-    nvidia = _query_smi(
-        ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"]
-    )
-    listed = _parse_nvidia_smi_gpu_ids(nvidia) if nvidia else []
-    if not listed:
+    try:
+        return [int(x.strip()) for x in cvd.split(",") if x.strip()]
+    except ValueError:
+        return None
+
+
+def _nvidia_smi_ids() -> list[int]:
+    """Indexes printed by ``nvidia-smi``, or nothing when that command fails."""
+    nvidia = _query_smi(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"])
+    if not nvidia:
         return []
-    if cvd:
-        try:
-            ids = [int(x.strip()) for x in cvd.split(",") if x.strip()]
-            if ids:
-                return ids
-        except ValueError:
-            pass
-    return listed
+    return _parse_nvidia_smi_gpu_ids(nvidia)
+
+
+def _nvidia_gpu_ids() -> tuple[list[int], bool]:
+    """Return ``(indexes, listed_by_nvidia_smi)``.
+
+    An empty ``CUDA_VISIBLE_DEVICES`` disables NVIDIA and does not call
+    ``nvidia-smi``. A non-empty integer list is the device list and does
+    not call ``nvidia-smi``, so a missing or slow binary cannot drop it
+    or stall detection. ``listed_by_nvidia_smi`` is False in both of
+    those cases. When the variable is unset or not an integer list, the
+    indexes come from ``nvidia-smi`` and the flag is True only when that
+    command printed indexes.
+    """
+    visible = _cuda_visible_ids()
+    if visible is not None and not visible:
+        return [], False
+    if visible:
+        return visible, False
+    listed = _nvidia_smi_ids()
+    return listed, bool(listed)
 
 
 def _select_gpus(requested: str | None = None) -> tuple[str, list[int]]:
@@ -205,9 +223,12 @@ def _select_gpus(requested: str | None = None) -> tuple[str, list[int]]:
     empty. An empty visibility variable disables that vendor and may be
     combined with the other vendor. A non-empty ``CUDA_VISIBLE_DEVICES``
     together with a non-empty ``HIP_VISIBLE_DEVICES`` or
-    ``ROCR_VISIBLE_DEVICES`` is an error. ``CUDA_VISIBLE_DEVICES`` selects
-    NVIDIA indexes only after ``nvidia-smi`` lists a GPU. The caller runs
-    that vendor's platform components, so the worker matches the id list.
+    ``ROCR_VISIBLE_DEVICES`` is an error. A non-empty integer
+    ``CUDA_VISIBLE_DEVICES`` is the NVIDIA list and does not require
+    ``nvidia-smi``. An ``amd-smi`` listing is still preferred when
+    ``nvidia-smi`` does not list a GPU. When both tools list a GPU, the
+    CUDA variable is the NVIDIA list. The caller runs that vendor's
+    platform components, so the worker matches the id list.
     Nothing listed is an empty result, and the manager stops.
     """
     import os
@@ -223,9 +244,9 @@ def _select_gpus(requested: str | None = None) -> tuple[str, list[int]]:
             " or ROCR_VISIBLE_DEVICES"
         )
 
-    nvidia_ids = _nvidia_gpu_ids()
-    # No requested platform and no ROCm mask: NVIDIA wins without amd-smi.
-    if requested != "rocm" and nvidia_ids and not rocm_names:
+    nvidia_ids, nvidia_listed = _nvidia_gpu_ids()
+    # nvidia-smi itself listed GPUs. Do not ask amd-smi.
+    if requested != "rocm" and nvidia_listed and not rocm_names:
         return "nvidia", nvidia_ids
     hip_ids = _amd_smi_hip_ids()
     if hip_ids:
@@ -233,6 +254,19 @@ def _select_gpus(requested: str | None = None) -> tuple[str, list[int]]:
 
         ids = visible_hip_ids(hip_ids)
         if ids:
+            # CUDA_VISIBLE_DEVICES already named indexes, and amd-smi
+            # listed GPUs. Prefer NVIDIA when nvidia-smi also lists a
+            # GPU. A missing or failed nvidia-smi keeps the HIP ids.
+            # This query does not run when amd-smi listed nothing, so a
+            # hung nvidia-smi cannot stall that path.
+            if (
+                nvidia_ids
+                and not nvidia_listed
+                and requested != "rocm"
+                and not rocm_names
+                and _nvidia_smi_ids()
+            ):
+                return "nvidia", nvidia_ids
             return "rocm", ids
         # The ROCm mask did not match an amd-smi device. A requested ROCm
         # platform stays on that empty list.

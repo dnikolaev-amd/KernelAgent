@@ -1558,6 +1558,43 @@ def test_no_listed_gpu_stops(monkeypatch, tmp_path):
         )
 
 
+def test_cuda_visible_devices_is_the_list_when_no_smi(monkeypatch):
+    from triton_kernel_agent.opt_manager import _detect_gpus, _nvidia_gpu_ids
+
+    launched: list[str] = []
+
+    def query(argv):
+        launched.append(argv[0])
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    _hide_rocm_masks(monkeypatch)
+    monkeypatch.setattr("triton_kernel_agent.platform.rocm._find_amd_smi", lambda: None)
+    monkeypatch.setattr("triton_kernel_agent.opt_manager._query_smi", query)
+    assert _nvidia_gpu_ids() == ([0, 1], False)
+    assert launched == []
+    assert _detect_gpus() == [0, 1]
+    assert launched == []
+
+
+def test_amd_list_wins_when_nvidia_smi_is_missing(monkeypatch):
+    from triton_kernel_agent.opt_manager import _detect_gpus
+
+    binary = "amd-smi"
+
+    def query(argv):
+        if argv == [binary, "list", "-e"]:
+            return _amd_enum(2, 3, 0, 1)
+        return None
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    _hide_rocm_masks(monkeypatch)
+    monkeypatch.setattr(
+        "triton_kernel_agent.platform.rocm._find_amd_smi", lambda: binary
+    )
+    monkeypatch.setattr("triton_kernel_agent.opt_manager._query_smi", query)
+    assert _detect_gpus() == [2, 3, 0, 1]
+
+
 def _amd_enum(*hip_ids: int) -> str:
     lines = []
     for index, hip_id in enumerate(hip_ids):
