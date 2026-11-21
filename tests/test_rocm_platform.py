@@ -786,6 +786,34 @@ def test_busier_helper_kernel_is_the_profiled_dispatch(tmp_path):
     assert metrics["sq_insts_valu"] == 40.0
 
 
+def test_rocclr_copy_does_not_win_the_profiled_dispatch(tmp_path):
+    stats = tmp_path / "stats.csv"
+    pmc = tmp_path / "pmc.csv"
+    # The copy has more total time than the Triton kernel.
+    stats.write_text(
+        "Name,Calls,TotalDurationNs,AverageNs,Percentage\n"
+        "__amd_rocclr_copyBuffer,1,2000000,2000000,70\n"
+        "__amd_rocclr_fillBufferAligned,1,400000,400000,14\n"
+        "triton_add,4,400000,100000,16\n"
+    )
+    Path(str(stats) + "_kernel_trace.csv").write_text(
+        "Kind,Kernel_Name,Start_Timestamp,End_Timestamp\n"
+        "KERNEL_DISPATCH,__amd_rocclr_copyBuffer,0,2000000\n"
+        "KERNEL_DISPATCH,triton_add,2000000,2100000\n"
+        "KERNEL_DISPATCH,triton_add,2100000,2200000\n"
+    )
+    pmc.write_text(
+        "Dispatch_Id,Kernel_Name,Counter_Name,Counter_Value\n"
+        "1,__amd_rocclr_copyBuffer,SQ_INSTS_VALU,1\n"
+        "2,triton_add,SQ_INSTS_VALU,10\n"
+        "3,triton_add,SQ_INSTS_VALU,80\n"
+    )
+    metrics = _merge_rocprof_outputs(stats, pmc)
+    # Last triton_add is 100000 ns. The longer copy is not the duration.
+    assert metrics["duration_ms"] == pytest.approx(0.1)
+    assert metrics["sq_insts_valu"] == 80.0
+
+
 def test_pmc_keeps_the_last_dispatch_of_the_profiled_kernel(tmp_path):
     stats = tmp_path / "stats.csv"
     pmc = tmp_path / "pmc.csv"

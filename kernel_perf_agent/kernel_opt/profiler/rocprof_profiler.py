@@ -471,13 +471,18 @@ def _read_csv_rows(csv_path: Path) -> list[dict[str, str]]:
         return []
 
 
+def _is_runtime_kernel(name: str) -> bool:
+    """True for PyTorch and ROCm runtime launches, not the profiled kernel."""
+    return "at::" in name or "__amd_rocclr_" in name
+
+
 def _busiest_kernel_name(rows: list[dict[str, str]]) -> str | None:
-    """Non-PyTorch stats row with the largest ``TotalDurationNs``."""
+    """Non-runtime stats row with the largest ``TotalDurationNs``."""
     best_name: str | None = None
     best_total = -1.0
     for row in rows:
         name = (row.get("Name") or "").strip()
-        if not name or "at::" in name:
+        if not name or _is_runtime_kernel(name):
             continue
         try:
             total = float(row.get("TotalDurationNs") or "")
