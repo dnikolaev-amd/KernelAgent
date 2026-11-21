@@ -68,9 +68,8 @@ def _specs_for_baseline(
 ) -> dict[str, Any] | None:
     """Peak-bandwidth specs for the manager's baseline roofline.
 
-    ROCm uses the specs provider so a missing name is detected and a raw
-    name such as ``gfx950`` is normalized. An exact ``get_gpu_specs`` lookup
-    misses both, and the cached baseline SOL would stay at 0.
+    ROCm uses the specs provider so a missing name is detected from the PCI
+    device id. An exact ``get_gpu_specs`` lookup is used for the NVIDIA path.
     """
     if rocm:
         from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
@@ -923,6 +922,22 @@ class OptimizationManager:
             if pid not in self._baseline_profile_cache and pid not in unseen:
                 unseen[pid] = parent.kernel_code
 
+        if not unseen:
+            return
+
+        from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import (
+            with_peak_bandwidth,
+        )
+
+        rocm_baseline = self._hide_caller_cuda_mask or (
+            self.worker_kwargs.get("target_platform") == "rocm"
+        )
+        # Outside the per-parent try: an unknown GPU stops the run instead of
+        # being logged once per parent.
+        specs = _specs_for_baseline(
+            self.worker_kwargs.get("gpu_name"), rocm=rocm_baseline
+        )
+
         for pid, kernel_code in unseen.items():
             try:
                 kernel_file = baseline_dir / f"{pid}.py"
@@ -943,16 +958,6 @@ class OptimizationManager:
 
                 ncu_metrics = profiler_results.metrics
                 flat_metrics = _get_triton_kernel_metrics(ncu_metrics)
-                from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import (
-                    with_peak_bandwidth,
-                )
-
-                rocm_baseline = self._hide_caller_cuda_mask or (
-                    self.worker_kwargs.get("target_platform") == "rocm"
-                )
-                specs = _specs_for_baseline(
-                    self.worker_kwargs.get("gpu_name"), rocm=rocm_baseline
-                )
                 flat_metrics = with_peak_bandwidth(flat_metrics, specs)
                 roofline_result = self._mgr_roofline.analyze(ncu_metrics=flat_metrics)
 

@@ -56,18 +56,18 @@ from triton_kernel_agent.platform.worker_runner import ROCmWorkerRunner  # noqa:
 
 
 def detect_amd_gpu_name() -> str | None:
-    """Name of the first visible HIP device, from ``amd-smi``.
+    """Name of the first visible HIP device, from its PCI device id.
 
     Does not import torch. The manager initializes HIP before it forks
     workers, and a forked child cannot re-initialize HIP.
 
-    ``MARKET_NAME`` is used when amd-smi prints one. Otherwise the ISA from
-    ``TARGET_GRAPHICS_VERSION`` is used. A shared name is split by device id.
-    One ``amd-smi`` ASIC read covers the name and the device id.
+    The device id selects the row. A device id with no row raises
+    ``ValueError`` and names the specs database. No device id returns
+    ``None``. ``MARKET_NAME`` and ``TARGET_GRAPHICS_VERSION`` are not read.
 
     Returns:
         GPU name string. ``None`` when no AMD GPU is visible, or when
-        ``amd-smi`` is missing, fails, or prints no ASIC data. Other
+        ``amd-smi`` is missing, fails, or prints no device id. Other
         exceptions propagate.
     """
     try:
@@ -79,136 +79,34 @@ def detect_amd_gpu_name() -> str | None:
     if found is None:
         return None
     asic, listed, hip_id = found
-    index = _parse_amd_smi_hip_index(listed).get(hip_id, hip_id)
-    name = _parse_amd_smi_market_names(asic).get(index)
-    if not name:
-        name = _parse_amd_smi_gfx_versions(asic).get(index)
-    if not name:
+    chip = _amd_smi_device_id(listed, asic, hip_id)
+    if chip is None:
         return None
-    if _gpu_name_needs_chip_id(name):
-        record = _amd_smi_gpu_record(listed, asic, hip_id)
-        chip, cu_count = record if record is not None else (None, None)
-        return _sku_for_torch_name(name, chip, cu_count)
-    return name
+    sku = _CHIP_ID_TO_SKU.get(chip)
+    if sku is None:
+        raise ValueError(
+            f"Unknown AMD device id 0x{chip:04x}. Add a row to "
+            "kernel_perf_agent/kernel_opt/diagnose_prompt/gpu_specs_database.py "
+            "and map the id to that row's name in _CHIP_ID_TO_SKU in "
+            "triton_kernel_agent/platform/rocm.py."
+        )
+    return sku
 
 
-# gfx942 is shared by MI300X and MI300A. gfx90a is shared by MI210, MI250,
-# and MI250X. A bare ISA name uses the discrete OAM entry when amd-smi
-# does not report a device id.
-_GFX_TO_SPEC_NAME = {
-    "gfx942": "AMD Instinct MI300X",
-    "gfx950": "AMD Instinct MI350X",
-    "gfx90a": "AMD Instinct MI250X",
-    "gfx908": "AMD Instinct MI100",
-}
-
-# Longer tokens first so MI250X is not read as MI250.
-_SKU_TOKENS = (
-    ("mi350x", "AMD Instinct MI350X"),
-    ("mi300x", "AMD Instinct MI300X"),
-    ("mi300a", "AMD Instinct MI300A"),
-    ("mi250x", "AMD Instinct MI250X"),
-    ("mi250", "AMD Instinct MI250"),
-    ("mi210", "AMD Instinct MI210"),
-    ("mi100", "AMD Instinct MI100"),
-)
-
-
-def _named_sku(raw_name: str) -> str | None:
-    """Return a spec-database key when the string names a product.
-
-    The combined ``MI250X / MI250`` string matches MI250X here. Callers that
-    have a PCI chip id use :func:`_gpu_name_needs_chip_id` first.
-    """
-    lowered = raw_name.lower()
-    for token, canonical in _SKU_TOKENS:
-        if token in lowered:
-            return canonical
-    return None
-
-
-def _names_both_mi250_products(raw_name: str) -> bool:
-    """True for the combined ``MI250X / MI250`` marketing name."""
-    lowered = raw_name.lower()
-    return "mi250x" in lowered and "mi250" in lowered.replace("mi250x", "")
-
-
-def _gpu_name_needs_chip_id(raw_name: str) -> bool:
-    """True when the detected name does not name a single spec row."""
-    if _names_both_mi250_products(raw_name):
-        return True
-    if _named_sku(raw_name) is not None:
-        return False
-    lowered = raw_name.lower()
-    return "gfx90a" in lowered or "gfx942" in lowered
-
-
-# Mesa drm data/amdgpu.ids. 0x740C is "MI250X / MI250"; CU count splits it.
-# 0x7410 is the MI210 virtual function.
-_GFX90A_CHIP_ID = {
+# libdrm data/amdgpu.ids, limited to products that have a spec row.
+# 0x740C is MI250 here. An MI250X board that reports 0x740C gets MI250 specs.
+_CHIP_ID_TO_SKU = {
+    0x738C: "AMD Instinct MI100",
     0x7408: "AMD Instinct MI250X",
+    0x740C: "AMD Instinct MI250",
     0x740F: "AMD Instinct MI210",
-    0x7410: "AMD Instinct MI210",
-}
-
-# gfx942 device ids that have a spec row. 0x74A2 is MI308X or MI300X
-# depending on the revision byte, so it stays on the gfx942 default.
-_GFX942_CHIP_ID = {
     0x74A0: "AMD Instinct MI300A",
     0x74A1: "AMD Instinct MI300X",
     0x74A9: "AMD Instinct MI300X",
-    0x74B5: "AMD Instinct MI300X",
-    0x74B6: "AMD Instinct MI300X",
     0x74BD: "AMD Instinct MI300X",
+    0x75A0: "AMD Instinct MI350X",
+    0x75A3: "AMD Instinct MI350X",
 }
-
-
-def sku_name_for_gfx90a_chip(chip_id: int | None, cu_count: int | None) -> str | None:
-    """Pick an MI200 product name from the PCI chip id.
-
-    ``amd-smi static --asic`` prints this id as ``DEVICE_ID``.
-    ``torch.cuda``'s ``pci_device_id`` is the bus slot, not this id.
-    """
-    if chip_id is None:
-        return None
-    chip_id = int(chip_id)
-    if chip_id == 0x740C:
-        if cu_count in (104, 208):
-            return "AMD Instinct MI250"
-        return "AMD Instinct MI250X"
-    return _GFX90A_CHIP_ID.get(chip_id)
-
-
-def sku_name_for_gfx942_chip(chip_id: int | None) -> str | None:
-    """Pick an MI300 product name from the PCI chip id."""
-    if chip_id is None:
-        return None
-    return _GFX942_CHIP_ID.get(int(chip_id))
-
-
-def sku_name_for_chip(chip_id: int | None, cu_count: int | None) -> str | None:
-    """Pick a spec-database key from a PCI chip id."""
-    sku = sku_name_for_gfx90a_chip(chip_id, cu_count)
-    if sku is not None:
-        return sku
-    return sku_name_for_gfx942_chip(chip_id)
-
-
-def _sku_for_torch_name(
-    raw_name: str,
-    chip_id: int | None,
-    cu_count: int | None,
-) -> str:
-    """Resolve a detected name, using the chip id when the name is shared.
-
-    ``raw_name`` is an amd-smi ``MARKET_NAME``, a ``TARGET_GRAPHICS_VERSION``,
-    or an explicit ``gpu_name``.
-    """
-    if _gpu_name_needs_chip_id(raw_name):
-        sku = sku_name_for_chip(chip_id, cu_count)
-        if sku is not None:
-            return sku
-    return raw_name
 
 
 def _parse_amd_smi_gpu_ids(text: str) -> list[int]:
@@ -234,46 +132,25 @@ def _parse_amd_smi_hip_index(text: str) -> dict[int, int]:
     return mapping
 
 
-def _parse_amd_smi_asic(text: str) -> dict[int, tuple[int, int | None]]:
-    """Map an ``amd-smi`` GPU index to ``(device_id, cu_count)``."""
+def _parse_amd_smi_device_ids(text: str) -> dict[int, int]:
+    """Map an ``amd-smi`` GPU index to its ``DEVICE_ID``."""
     index = None
-    device_id = None
-    cu_count = None
-    parsed: dict[int, tuple[int, int | None]] = {}
-
-    def store() -> None:
-        if index is not None and device_id is not None:
-            parsed[index] = (device_id, cu_count)
-
+    parsed: dict[int, int] = {}
     for line in text.splitlines():
         gpu = re.match(r"^GPU:\s*(\d+)\s*$", line)
         if gpu:
-            store()
             index = int(gpu.group(1))
-            device_id = None
-            cu_count = None
             continue
         device = re.search(r"DEVICE_ID:\s*(0x[0-9a-fA-F]+)", line)
-        if device:
-            device_id = int(device.group(1), 16)
-            continue
-        units = re.search(r"NUM_COMPUTE_UNITS:\s*(\d+)", line)
-        if units:
-            cu_count = int(units.group(1))
-    store()
+        if device and index is not None:
+            parsed[index] = int(device.group(1), 16)
     return parsed
 
 
-def _amd_smi_gpu_record(
-    list_text: str,
-    asic_text: str,
-    hip_id: int,
-) -> tuple[int, int | None] | None:
-    """ASIC record for the GPU torch exposes as ``hip_id``."""
-    asics = _parse_amd_smi_asic(asic_text)
-    hip_index = _parse_amd_smi_hip_index(list_text)
-    index = hip_index.get(hip_id, hip_id)
-    return asics.get(index)
+def _amd_smi_device_id(list_text: str, asic_text: str, hip_id: int) -> int | None:
+    """``DEVICE_ID`` of the GPU torch exposes as ``hip_id``."""
+    index = _parse_amd_smi_hip_index(list_text).get(hip_id, hip_id)
+    return _parse_amd_smi_device_ids(asic_text).get(index)
 
 
 def _find_amd_smi() -> str | None:
@@ -418,76 +295,6 @@ def _visible_asic() -> tuple[str, str, int] | None:
         return None
     listed, hip_id = _visible_hip_listing()
     return asic, listed, hip_id
-
-
-def _amd_smi_chip_id_and_cu_count() -> tuple[int | None, int | None]:
-    """Device id and CU count from ``amd-smi``, or ``(None, None)``."""
-    found = _visible_asic()
-    if found is None:
-        return None, None
-    asic, listed, hip_id = found
-    record = _amd_smi_gpu_record(listed, asic, hip_id)
-    if record is None:
-        return None, None
-    return record
-
-
-def _parse_amd_smi_field(text: str, field: str) -> dict[int, str]:
-    """Map an ``amd-smi`` GPU index to one ASIC field."""
-    index = None
-    values: dict[int, str] = {}
-    pattern = re.compile(rf"^\s*{field}:\s*(.+?)\s*$")
-    for line in text.splitlines():
-        gpu = re.match(r"^GPU:\s*(\d+)\s*$", line)
-        if gpu:
-            index = int(gpu.group(1))
-            continue
-        match = pattern.match(line)
-        if match is not None and index is not None:
-            values[index] = match.group(1)
-    return values
-
-
-def _parse_amd_smi_market_names(text: str) -> dict[int, str]:
-    """Map an ``amd-smi`` GPU index to its ``MARKET_NAME``."""
-    return _parse_amd_smi_field(text, "MARKET_NAME")
-
-
-def _parse_amd_smi_gfx_versions(text: str) -> dict[int, str]:
-    """Map an ``amd-smi`` GPU index to ``TARGET_GRAPHICS_VERSION``."""
-    return _parse_amd_smi_field(text, "TARGET_GRAPHICS_VERSION")
-
-
-def _normalize_amd_gpu_name(raw_name: str) -> str:
-    """Map a detected GPU name to a key in the GPU specs database.
-
-    The name comes from amd-smi (``MARKET_NAME`` or
-    ``TARGET_GRAPHICS_VERSION``) or from an explicit ``gpu_name``.
-    Form-factor suffixes are stripped, bare ISA names such as ``gfx942``
-    are mapped, and a missing ``AMD`` prefix is added.
-
-    A combined ``MI250X/MI250`` string stays ``MI250X``. ``detect_amd_gpu_name``
-    splits that with the chip id. An explicit ``gpu_name`` does not.
-    """
-    # Strip trailing form-factor suffixes
-    for suffix in (" OAM", " PCIe", " SXM", " NVL"):
-        if raw_name.endswith(suffix):
-            raw_name = raw_name[: -len(suffix)].strip()
-
-    named = _named_sku(raw_name)
-    if named is not None:
-        return named
-
-    lowered = raw_name.lower()
-    for gfx, canonical in _GFX_TO_SPEC_NAME.items():
-        if gfx in lowered:
-            return canonical
-
-    # Ensure "AMD Instinct" prefix
-    if not raw_name.startswith("AMD "):
-        raw_name = "AMD " + raw_name
-
-    return raw_name
 
 
 # ---------------------------------------------------------------------------
@@ -645,18 +452,16 @@ class ROCmAcceleratorSpecsProvider(AcceleratorSpecsProvider):
                 raise ValueError(
                     "Could not detect AMD GPU name. Provide gpu_name explicitly."
                 )
-            device_name = _normalize_amd_gpu_name(raw)
+            device_name = raw
 
         specs = get_gpu_specs(device_name)
         if specs is None:
-            # Try normalization in case the raw name was passed directly
-            normalized = _normalize_amd_gpu_name(device_name)
-            specs = get_gpu_specs(normalized)
-
-        if specs is None:
             raise ValueError(
                 f"AMD GPU '{device_name}' not found in specs database. "
-                "Add it to kernel_perf_agent/kernel_opt/diagnose_prompt/gpu_specs_database.py"
+                "Use the full key form, such as 'AMD Instinct MI300X'. "
+                "To detect the GPU automatically, omit gpu_name. "
+                "To add a row, edit "
+                "kernel_perf_agent/kernel_opt/diagnose_prompt/gpu_specs_database.py"
             )
         return specs
 
@@ -814,7 +619,7 @@ class ROCmBottleneckAnalyzer(BottleneckAnalyzerBase):
             if not gpu_name:
                 raw = detect_amd_gpu_name()
                 if raw:
-                    gpu_name = _normalize_amd_gpu_name(raw)
+                    gpu_name = raw
             if not gpu_name:
                 raise ValueError("gpu_name is required for ROCmBottleneckAnalyzer")
 

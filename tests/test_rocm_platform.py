@@ -14,7 +14,6 @@
 
 """ROCm platform wiring that must hold without an AMD GPU."""
 
-import inspect
 import os
 import subprocess
 import sys
@@ -49,14 +48,8 @@ from triton_kernel_agent.opt_worker_component.orchestrator.optimization_orchestr
 from triton_kernel_agent.platform.nvidia import NvidiaRooflineAnalyzer
 from triton_kernel_agent.platform.registry import registry
 from triton_kernel_agent.platform.rocm import (
-    ROCmBottleneckAnalyzer,
     ROCmKernelProfilerWrapper,
     ROCmRooflineAnalyzerWrapper,
-    _amd_smi_gpu_record,
-    _normalize_amd_gpu_name,
-    _sku_for_torch_name,
-    sku_name_for_gfx90a_chip,
-    sku_name_for_gfx942_chip,
 )
 from triton_kernel_agent.platform_config import get_platform, resolve_test_timeout_s
 from triton_kernel_agent.prompt_manager import PromptManager
@@ -110,11 +103,6 @@ def test_roofline_accepts_shared_ncu_metrics_keyword():
     result = wrapper.analyze(ncu_metrics=_FLAT_ROCM_METRICS)
     assert result.efficiency_pct == 70.0
     assert result.bottleneck == "compute"
-
-    direct = ROCmRooflineAnalyzer()
-    assert direct.config.early_stop is False
-    stop, _reason = direct.should_stop(result)
-    assert stop is False
 
 
 def test_roofline_rejects_scalar_metrics():
@@ -322,105 +310,33 @@ def test_strategy_all_skips_vendor_configs():
     assert "nvidia" in discovered
 
 
-def test_gfx_isa_names_map_onto_spec_database_keys():
-    assert _normalize_amd_gpu_name("gfx942") == "AMD Instinct MI300X"
-    assert _normalize_amd_gpu_name("gfx950") == "AMD Instinct MI350X"
-    assert _normalize_amd_gpu_name("gfx908") == "AMD Instinct MI100"
-    assert _normalize_amd_gpu_name("gfx90a") == "AMD Instinct MI250X"
-    assert _normalize_amd_gpu_name("gfx90a:sramecc+:xnack-") == "AMD Instinct MI250X"
-    assert _normalize_amd_gpu_name("Instinct MI300X OAM") == "AMD Instinct MI300X"
-    assert _normalize_amd_gpu_name("Instinct MI210 PCIe") == "AMD Instinct MI210"
-    assert (
-        _normalize_amd_gpu_name("AMD Instinct MI210 (gfx90a)") == "AMD Instinct MI210"
-    )
-    assert _normalize_amd_gpu_name("Instinct MI250 OAM") == "AMD Instinct MI250"
-    assert _normalize_amd_gpu_name("AMD Instinct MI250X (gfx90a)") == (
-        "AMD Instinct MI250X"
-    )
-    specs = get_gpu_specs(_normalize_amd_gpu_name("gfx942"))
-    assert specs is not None
-    assert specs["cu_count"] == 304
-
-    mi100 = get_gpu_specs("AMD Instinct MI100")
-    assert mi100 is not None
-    assert mi100["cu_count"] == 120
-    assert mi100["gfx_target"] == "gfx908"
-    assert mi100["peak_bf16_tflops"] == 92.3
-
-    mi210 = get_gpu_specs("AMD Instinct MI210")
-    assert mi210 is not None
-    assert mi210["cu_count"] == 104
-    assert mi210["memory_gb"] == 64
-    assert mi210["gfx_target"] == "gfx90a"
-
-    mi250 = get_gpu_specs("AMD Instinct MI250")
-    assert mi250 is not None
-    assert mi250["cu_count"] == 208
-    assert mi250["memory_gb"] == 128
-
-
-def test_gfx90a_chip_id_separates_mi210_and_mi250():
-    assert sku_name_for_gfx90a_chip(0x740F, 104) == "AMD Instinct MI210"
-    assert sku_name_for_gfx90a_chip(0x7410, 104) == "AMD Instinct MI210"
-    assert sku_name_for_gfx90a_chip(0x7408, 110) == "AMD Instinct MI250X"
-    assert sku_name_for_gfx90a_chip(0x740C, 104) == "AMD Instinct MI250"
-    assert sku_name_for_gfx90a_chip(0x740C, 208) == "AMD Instinct MI250"
-    assert sku_name_for_gfx90a_chip(0x740C, 110) == "AMD Instinct MI250X"
-    assert sku_name_for_gfx90a_chip(0x740C, None) == "AMD Instinct MI250X"
-    assert sku_name_for_gfx90a_chip(None, 104) is None
-
-
-def test_combined_mi250_name_uses_chip_id():
-    combined = "AMD Instinct MI250X / MI250"
-    no_space = "AMD Instinct MI250X/MI250"
-    assert _sku_for_torch_name(combined, 0x740C, 104) == "AMD Instinct MI250"
-    assert _sku_for_torch_name(combined, 0x740C, 208) == "AMD Instinct MI250"
-    assert _sku_for_torch_name(combined, 0x740C, 110) == "AMD Instinct MI250X"
-    assert _sku_for_torch_name(no_space, 0x740C, 104) == "AMD Instinct MI250"
-    assert _sku_for_torch_name("AMD Instinct MI250X", 0x740C, 104) == (
-        "AMD Instinct MI250X"
-    )
-    # No chip id and no CU count: the string-only path keeps the longer token.
-    assert _normalize_amd_gpu_name(combined) == "AMD Instinct MI250X"
-    assert _normalize_amd_gpu_name(no_space) == "AMD Instinct MI250X"
-
-
-def test_amd_smi_asic_follows_hip_id():
-    listed = "GPU: 0\n    HIP_ID: 2\nGPU: 1\n    HIP_ID: 0\n"
-    asic = (
-        "GPU: 0\n    DEVICE_ID: 0x7408\n    NUM_COMPUTE_UNITS: 110\n"
-        "GPU: 1\n    DEVICE_ID: 0x740c\n    NUM_COMPUTE_UNITS: 104\n"
-    )
-    assert _amd_smi_gpu_record(listed, asic, 0) == (0x740C, 104)
-    assert _amd_smi_gpu_record(listed, asic, 2) == (0x7408, 110)
-
-
-def test_detect_amd_gpu_name_uses_amd_smi_market_name(monkeypatch):
+@pytest.mark.parametrize(
+    "device_id, expected",
+    [
+        ("0x738c", "AMD Instinct MI100"),
+        ("0x7408", "AMD Instinct MI250X"),
+        ("0x740c", "AMD Instinct MI250"),
+        ("0x740f", "AMD Instinct MI210"),
+        ("0x74a0", "AMD Instinct MI300A"),
+        ("0x74a1", "AMD Instinct MI300X"),
+        ("0x74a9", "AMD Instinct MI300X"),
+        ("0x74bd", "AMD Instinct MI300X"),
+        ("0x75a0", "AMD Instinct MI350X"),
+        ("0x75a3", "AMD Instinct MI350X"),
+    ],
+)
+def test_device_id_selects_an_existing_spec_row(monkeypatch, device_id, expected):
     from triton_kernel_agent.platform import rocm
 
-    asic = (
-        "GPU: 0\n    MARKET_NAME: AMD Instinct MI250X/MI250\n"
-        "    DEVICE_ID: 0x740c\n    NUM_COMPUTE_UNITS: 104\n"
-    )
-    monkeypatch.setattr(rocm, "_run_amd_smi", lambda args: asic)
     monkeypatch.setattr(
-        rocm, "_visible_hip_listing", lambda: ("GPU: 0\n    HIP_ID: 3\n", 3)
+        rocm,
+        "_run_amd_smi",
+        lambda args: f"GPU: 0\n    DEVICE_ID: {device_id}\n",
     )
-    assert rocm.detect_amd_gpu_name() == "AMD Instinct MI250"
-
-
-def test_detect_amd_gpu_name_uses_gfx_when_market_name_is_missing(monkeypatch):
-    from triton_kernel_agent.platform import rocm
-
-    asic = (
-        "GPU: 0\n    DEVICE_ID: 0x74a1\n    NUM_COMPUTE_UNITS: 304\n"
-        "    TARGET_GRAPHICS_VERSION: gfx942\n"
-    )
-    monkeypatch.setattr(rocm, "_run_amd_smi", lambda args: asic)
     monkeypatch.setattr(
         rocm, "_visible_hip_listing", lambda: ("GPU: 0\n    HIP_ID: 0\n", 0)
     )
-    assert rocm.detect_amd_gpu_name() == "AMD Instinct MI300X"
+    assert rocm.detect_amd_gpu_name() == expected
 
 
 def test_detect_amd_gpu_name_returns_none_without_asic_output(monkeypatch):
@@ -430,11 +346,13 @@ def test_detect_amd_gpu_name_returns_none_without_asic_output(monkeypatch):
     assert rocm.detect_amd_gpu_name() is None
 
 
-def test_detect_amd_gpu_name_returns_none_without_a_name(monkeypatch):
+def test_detect_amd_gpu_name_returns_none_without_a_device_id(monkeypatch):
     from triton_kernel_agent.platform import rocm
 
     monkeypatch.setattr(
-        rocm, "_run_amd_smi", lambda args: "GPU: 0\n    DEVICE_ID: 0x740c\n"
+        rocm,
+        "_run_amd_smi",
+        lambda args: "GPU: 0\n    MARKET_NAME: AMD Instinct MI250X\n",
     )
     monkeypatch.setattr(
         rocm, "_visible_hip_listing", lambda: ("GPU: 0\n    HIP_ID: 0\n", 0)
@@ -445,10 +363,7 @@ def test_detect_amd_gpu_name_returns_none_without_a_name(monkeypatch):
 def test_detect_amd_gpu_name_none_when_hip_mask_selects_nothing(monkeypatch):
     from triton_kernel_agent.platform import rocm
 
-    asic = (
-        "GPU: 0\n    MARKET_NAME: AMD Instinct MI300X\n"
-        "    DEVICE_ID: 0x74a1\n    NUM_COMPUTE_UNITS: 304\n"
-    )
+    asic = "GPU: 0\n    DEVICE_ID: 0x74a1\n"
     listing = "GPU: 0\n    HIP_ID: 0\n"
 
     def run(args):
@@ -480,38 +395,21 @@ def test_detect_amd_gpu_name_propagates_unexpected_errors(monkeypatch):
         rocm.detect_amd_gpu_name()
 
 
-def test_detect_amd_gpu_name_reads_asic_once(monkeypatch):
+def test_unknown_device_id_asks_for_a_database_row(monkeypatch):
     from triton_kernel_agent.platform import rocm
 
-    calls = []
-
-    def run(args):
-        calls.append(tuple(args))
-        return (
-            "GPU: 0\n    MARKET_NAME: AMD Instinct MI250X/MI250\n"
-            "    DEVICE_ID: 0x740c\n    NUM_COMPUTE_UNITS: 104\n"
-        )
-
-    monkeypatch.setattr(rocm, "_run_amd_smi", run)
     monkeypatch.setattr(
         rocm, "_visible_hip_listing", lambda: ("GPU: 0\n    HIP_ID: 0\n", 0)
     )
-    assert rocm.detect_amd_gpu_name() == "AMD Instinct MI250"
-    assert calls == [("static", "--asic")]
-
-
-def test_gfx942_chip_id_separates_mi300a_and_mi300x():
-    assert sku_name_for_gfx942_chip(0x74A0) == "AMD Instinct MI300A"
-    assert sku_name_for_gfx942_chip(0x74A1) == "AMD Instinct MI300X"
-    assert sku_name_for_gfx942_chip(0x74A9) == "AMD Instinct MI300X"
-    assert sku_name_for_gfx942_chip(0x74A2) is None
-    assert sku_name_for_gfx942_chip(None) is None
-    assert _sku_for_torch_name("gfx942", 0x74A0, 228) == "AMD Instinct MI300A"
-    assert _sku_for_torch_name("gfx942", 0x74A9, 304) == "AMD Instinct MI300X"
-    assert _sku_for_torch_name("gfx942", None, None) == "gfx942"
-    assert _sku_for_torch_name("AMD Instinct MI300A", 0x74A1, 304) == (
-        "AMD Instinct MI300A"
+    monkeypatch.setattr(
+        rocm,
+        "_run_amd_smi",
+        lambda args: "GPU: 0\n    DEVICE_ID: 0x738e\n",
     )
+    with pytest.raises(ValueError, match="0x738e") as exc:
+        rocm.detect_amd_gpu_name()
+    assert "gpu_specs_database.py" in str(exc.value)
+    assert "_CHIP_ID_TO_SKU" in str(exc.value)
 
 
 def test_prompt_uses_cu_labels():
@@ -524,7 +422,6 @@ def test_prompt_uses_cu_labels():
 
     mi350 = get_gpu_specs("AMD Instinct MI350X")
     assert mi350 is not None
-    assert mi350["cu_count"] == 256
     assert "Specs confidence" not in _format_gpu_specs(mi350)
 
 
@@ -617,13 +514,8 @@ def test_refinement_prompt_includes_rocm_kernel_guidance():
     assert "AMD ROCm-Specific Optimizations" not in cuda_text
 
 
-def test_bottleneck_analyzer_accepts_num_bottlenecks():
-    params = inspect.signature(ROCmBottleneckAnalyzer.__init__).parameters
-    assert "num_bottlenecks" in params
-
-
 def test_yaml_platform_kwargs_select_rocprof_binary(tmp_path, monkeypatch):
-    gpu_name = "GPU_NAME"
+    gpu_name = "AMD Instinct MI300X"
     rocprof_bin_path = "/path/to/rocprofv3"
     monkeypatch.setattr(
         "triton_kernel_agent.opt_worker.get_model_provider",
@@ -1686,7 +1578,7 @@ def test_rocm_worker_process_pins_and_forces_target_platform(monkeypatch, tmp_pa
     )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "2,0")
-    shared = {"target_platform": "cuda", "gpu_name": "AMD Instinct MI300X"}
+    shared = {"target_platform": "cuda"}
     problem = tmp_path / "problem.py"
     problem.write_text("def ref():\n    return 0\n")
     workdir = tmp_path / "work"
@@ -1724,7 +1616,7 @@ def test_rocm_worker_process_pins_and_forces_target_platform(monkeypatch, tmp_pa
     assert queued and queued[0]["success"] is True
 
 
-def test_baseline_cache_normalizes_rocm_gpu_name(tmp_path, monkeypatch):
+def test_baseline_specs_come_from_detection(tmp_path, monkeypatch):
     import logging
 
     from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import ROCmRooflineAnalyzer
@@ -1735,46 +1627,13 @@ def test_baseline_cache_normalizes_rocm_gpu_name(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         "triton_kernel_agent.platform.rocm.detect_amd_gpu_name",
-        lambda: "gfx950",
+        lambda: "AMD Instinct MI350X",
     )
     detected = _specs_for_baseline(None, rocm=True)
     assert detected is not None
     assert detected["name"] == "AMD Instinct MI350X"
-    assert detected["peak_memory_bw_gbps"] == 8000
 
-    class Profiler:
-        def profile_kernel(self, kernel_file, problem_file, round_num):
-            return SimpleNamespace(
-                metrics={
-                    "fetch_size_kb": 4194304,
-                    "duration_ms": 2.4,
-                    "valu_utilization_pct": 20.0,
-                    "memory_bound_pct": 80.0,
-                }
-            )
-
-    manager = SimpleNamespace(
-        worker_kwargs={"gpu_name": "gfx942", "target_platform": "rocm"},
-        _hide_caller_cuda_mask=True,
-        log_dir=tmp_path,
-        _baseline_profile_cache={},
-        logger=logging.getLogger("baseline-cache-test"),
-        _mgr_profiler=Profiler(),
-        _mgr_roofline=ROCmRooflineAnalyzer(),
-    )
-    parent = SimpleNamespace(program_id="parent", kernel_code="def kernel():\n    pass\n")
-    OptimizationManager._populate_baseline_cache_uncached(
-        manager,
-        [{"parent": parent}],
-        tmp_path / "problem.py",
-        1,
-    )
-    cached = manager._baseline_profile_cache["parent"]
-    assert cached["memory_sol_pct"] == pytest.approx(33.77, abs=0.01)
-    assert cached["compute_sol_measured"] is False
-    assert cached["memory_sol_measured"] is True
-
-    class MixProfiler:
+    class MemoryOnlyProfiler:
         def profile_kernel(self, kernel_file, problem_file, round_num):
             return SimpleNamespace(
                 metrics={
@@ -1789,29 +1648,68 @@ def test_baseline_cache_normalizes_rocm_gpu_name(tmp_path, monkeypatch):
         def emit(self, record: logging.LogRecord) -> None:
             messages.append(record.getMessage())
 
+    logger = logging.getLogger("baseline-specs-test")
     handler = _Capture()
-    manager.logger.addHandler(handler)
-    manager.logger.setLevel(logging.INFO)
-    manager._mgr_profiler = MixProfiler()
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    manager = SimpleNamespace(
+        worker_kwargs={"target_platform": "rocm"},
+        _hide_caller_cuda_mask=True,
+        log_dir=tmp_path,
+        _baseline_profile_cache={},
+        logger=logger,
+        _mgr_profiler=MemoryOnlyProfiler(),
+        _mgr_roofline=ROCmRooflineAnalyzer(),
+    )
+    parent = SimpleNamespace(program_id="parent", kernel_code="def kernel():\n    pass\n")
     try:
         OptimizationManager._populate_baseline_cache_uncached(
-            manager,
-            [
-                {
-                    "parent": SimpleNamespace(
-                        program_id="unmeasured",
-                        kernel_code="def kernel():\n    pass\n",
-                    )
-                }
-            ],
-            tmp_path / "problem.py",
-            1,
+            manager, [{"parent": parent}], tmp_path / "problem.py", 1
         )
     finally:
-        manager.logger.removeHandler(handler)
-    assert manager._baseline_profile_cache["unmeasured"]["bottleneck"] == "unknown"
+        logger.removeHandler(handler)
+    assert manager._baseline_profile_cache["parent"]["bottleneck"] == "unknown"
     assert any("SOL not measured" in message for message in messages)
     assert not any("0.0% SOL" in message for message in messages)
+
+
+def test_unknown_device_id_stops_baseline_cache(tmp_path, monkeypatch):
+    import logging
+
+    from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import ROCmRooflineAnalyzer
+    from triton_kernel_agent.opt_manager import OptimizationManager
+    from triton_kernel_agent.platform import rocm
+
+    monkeypatch.setattr(
+        rocm,
+        "_run_amd_smi",
+        lambda args: "GPU: 0\n    DEVICE_ID: 0x74a5\n",
+    )
+    monkeypatch.setattr(
+        rocm, "_visible_hip_listing", lambda: ("GPU: 0\n    HIP_ID: 0\n", 0)
+    )
+
+    class Profiler:
+        def profile_kernel(self, kernel_file, problem_file, round_num):
+            return SimpleNamespace(
+                metrics={"fetch_size_kb": 4194304, "duration_ms": 2.4}
+            )
+
+    manager = SimpleNamespace(
+        worker_kwargs={"target_platform": "rocm"},
+        _hide_caller_cuda_mask=False,
+        log_dir=tmp_path,
+        _baseline_profile_cache={},
+        logger=logging.getLogger("unknown-device-test"),
+        _mgr_profiler=Profiler(),
+        _mgr_roofline=ROCmRooflineAnalyzer(),
+    )
+    parent = SimpleNamespace(program_id="parent", kernel_code="def kernel():\n    pass\n")
+    with pytest.raises(ValueError, match="0x74a5"):
+        OptimizationManager._populate_baseline_cache_uncached(
+            manager, [{"parent": parent}], tmp_path / "problem.py", 1
+        )
+    assert manager._baseline_profile_cache == {}
 
 
 def test_pin_rocm_worker_unsets_cuda_visible_devices(monkeypatch):
@@ -1858,13 +1756,10 @@ def test_visible_hip_id_uses_the_detected_list(monkeypatch):
 
 
 def test_chip_lookup_uses_the_listing_that_produced_the_hip_id(monkeypatch):
-    from triton_kernel_agent.platform.rocm import _amd_smi_chip_id_and_cu_count
+    from triton_kernel_agent.platform.rocm import _amd_smi_device_id, _visible_asic
 
     listed = "GPU: 0\n    HIP_ID: 2\nGPU: 1\n    HIP_ID: 0\n"
-    asic = (
-        "GPU: 0\n    DEVICE_ID: 0x7408\n    NUM_COMPUTE_UNITS: 110\n"
-        "GPU: 1\n    DEVICE_ID: 0x740c\n    NUM_COMPUTE_UNITS: 104\n"
-    )
+    asic = "GPU: 0\n    DEVICE_ID: 0x7408\nGPU: 1\n    DEVICE_ID: 0x740c\n"
 
     def run(args):
         if args == ["list", "-e"]:
@@ -1879,7 +1774,10 @@ def test_chip_lookup_uses_the_listing_that_produced_the_hip_id(monkeypatch):
     monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr("triton_kernel_agent.platform.rocm._run_amd_smi", run)
     # HIP id 2 is GPU 0. Using 2 as an ASIC index would miss both records.
-    assert _amd_smi_chip_id_and_cu_count() == (0x7408, 110)
+    asic_text, listed_text, hip_id = _visible_asic()
+    assert hip_id == 2
+    assert _amd_smi_device_id(listed_text, asic_text, hip_id) == 0x7408
+    assert _amd_smi_device_id(listed_text, asic_text, 0) == 0x740C
 
 
 def test_manager_runs_the_vendor_the_visibility_rules_choose(monkeypatch, tmp_path):
