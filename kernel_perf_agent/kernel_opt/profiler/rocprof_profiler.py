@@ -86,6 +86,21 @@ _PMC_V3_PASSES: list[list[str] | tuple[list[str], ...]] = [
     _PMC_PASS4,
 ]
 
+# Compute SOL inputs. A failed group leaves Compute SOL unmeasured and does
+# not fail the profile. gfx950 reports SQ_INSTS_VALU_FLOPS_FP32. gfx90a
+# silently drops that name and reports the ADD/MUL/FMA instruction counts.
+_PMC_OPTIONAL_PASSES: list[list[str]] = [
+    [
+        "SQ_INSTS_VALU_FLOPS_FP32",
+        "SQ_INSTS_VALU_ADD_F32",
+        "SQ_INSTS_VALU_MUL_F32",
+        "SQ_INSTS_VALU_FMA_F32",
+        "MfmaUtil",
+    ]
+]
+
+_WAVE_LANES = 64
+
 # Derived metric keys returned in the normalized metrics dict
 ROCM_METRIC_KEYS = [
     "sq_waves",
@@ -102,6 +117,8 @@ ROCM_METRIC_KEYS = [
     "tcc_ea_wrreq",
     "fetch_size_kb",
     "write_size_kb",
+    "valu_fp32_flops",  # FP32 VALU FLOPs of the profiled dispatch
+    "mfma_util_pct",  # MFMA pipe busy cycles as percent of peak
     # Derived
     "valu_utilization_pct",  # VALU share of counted shader instructions
     "memory_bound_pct",  # VMEM share of counted shader instructions
@@ -363,9 +380,13 @@ def _run_rocprofv3_pmc_passes(
     _drop_rocprof_outputs(dest)
     combined_header: list[str] | None = None
     combined_rows: list[list[str]] = []
-    for index, entry in enumerate(_PMC_V3_PASSES):
+    passes = [(entry, True) for entry in _PMC_V3_PASSES] + [
+        (entry, False) for entry in _PMC_OPTIONAL_PASSES
+    ]
+    for index, (entry, required) in enumerate(passes):
         choices = entry if isinstance(entry, tuple) else (entry,)
         collected: list[list[str]] | None = None
+        failure = ""
         for choice_index, counters in enumerate(choices):
             command_timeout = _remaining_timeout(timeout, deadline)
             pass_input = workdir / f"rocprof_input_pass{index}_{choice_index}.txt"
@@ -395,32 +416,32 @@ def _run_rocprofv3_pmc_passes(
                 timeout=command_timeout,
                 check=False,
             )
-            another_choice = choice_index + 1 < len(choices)
             if result.returncode != 0:
-                if another_choice:
-                    continue
-                raise RuntimeError(
+                failure = (
                     f"rocprof PMC pass {index + 1} failed (rc={result.returncode}):\n"
                     f"{(result.stderr or result.stdout)[:500]}"
                 )
+                continue
             if not _created_by_this_run(csv_path):
-                if another_choice:
-                    continue
-                raise RuntimeError(
+                failure = (
                     f"rocprof PMC pass {index + 1} exited 0 but wrote no {csv_path.name}"
                 )
+                continue
             with csv_path.open(newline="") as handle:
                 rows = list(csv.reader(handle))
             if len(rows) < 2:
-                if another_choice:
-                    continue
-                raise RuntimeError(
-                    f"rocprof PMC pass {index + 1} wrote no counter rows in {csv_path.name}"
+                failure = (
+                    f"rocprof PMC pass {index + 1} wrote no counter rows in "
+                    f"{csv_path.name}"
                 )
+                continue
             collected = rows
             break
         if collected is None:
-            raise RuntimeError(f"rocprof PMC pass {index + 1} produced no counter rows")
+            if required:
+                raise RuntimeError(failure)
+            print(f"[rocprof] Optional PMC pass {index + 1} skipped: {failure}")
+            continue
         if combined_header is None:
             combined_header = collected[0]
         combined_rows.extend(collected[1:])
@@ -761,12 +782,31 @@ def _merge_rocprof_outputs(
         ("tcc_ea_wrreq", ("tcc_ea_wrreq_sum", "tcc_ea0_wrreq_sum")),
         ("fetch_size_kb", ("fetch_size",)),
         ("write_size_kb", ("write_size",)),
+        ("mfma_util_pct", ("mfmautil",)),
     )
     metrics: dict[str, Any] = {"duration_ms": stats["duration_ms"]}
     for key, names in fields:
         value = next((raw[name] for name in names if name in raw), None)
         if value is not None:
             metrics[key] = value
+
+    if "sq_insts_valu_flops_fp32" in raw:
+        # gfx950 counts FP32 FLOPs in units of one wave's lanes.
+        metrics["valu_fp32_flops"] = raw["sq_insts_valu_flops_fp32"] * _WAVE_LANES
+    elif all(
+        name in raw
+        for name in (
+            "sq_insts_valu_add_f32",
+            "sq_insts_valu_mul_f32",
+            "sq_insts_valu_fma_f32",
+        )
+    ):
+        # gfx90a counts wave instructions. An FMA is two FLOPs per lane.
+        metrics["valu_fp32_flops"] = _WAVE_LANES * (
+            raw["sq_insts_valu_add_f32"]
+            + raw["sq_insts_valu_mul_f32"]
+            + 2.0 * raw["sq_insts_valu_fma_f32"]
+        )
 
     # Derived: L2 cache hit rate
     if "tcc_hit" in metrics and "tcc_miss" in metrics:

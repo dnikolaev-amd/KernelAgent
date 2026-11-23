@@ -926,7 +926,7 @@ class OptimizationManager:
             return
 
         from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import (
-            with_peak_bandwidth,
+            with_peak_specs,
         )
 
         rocm_baseline = self._hide_caller_cuda_mask or (
@@ -958,7 +958,7 @@ class OptimizationManager:
 
                 ncu_metrics = profiler_results.metrics
                 flat_metrics = _get_triton_kernel_metrics(ncu_metrics)
-                flat_metrics = with_peak_bandwidth(flat_metrics, specs)
+                flat_metrics = with_peak_specs(flat_metrics, specs)
                 roofline_result = self._mgr_roofline.analyze(ncu_metrics=flat_metrics)
 
                 self._baseline_profile_cache[pid] = {

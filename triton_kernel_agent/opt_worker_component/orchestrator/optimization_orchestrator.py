@@ -318,12 +318,12 @@ def _sol_log_clause(result: Any) -> str:
 def _metrics_with_peak(
     metrics: dict[str, Any], gpu_specs: dict[str, Any] | None
 ) -> dict[str, Any]:
-    """Attach the spec's peak bandwidth so ROCm memory SOL can use it."""
+    """Attach the spec's peaks so ROCm memory and compute SOL can use them."""
     from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import (
-        with_peak_bandwidth,
+        with_peak_specs,
     )
 
-    return with_peak_bandwidth(metrics, gpu_specs)
+    return with_peak_specs(metrics, gpu_specs)
 
 
 def should_profile_final_kernel(

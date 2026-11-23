@@ -17,10 +17,12 @@ ROCm Roofline Analysis using rocprof hardware counters.
 
 NVIDIA NCU reports Speed of Light as percent of peak. rocprof does not.
 Memory SOL is the profiled traffic, ``(FETCH_SIZE + WRITE_SIZE) / duration``,
-divided by ``peak_memory_bw_gbps``. VALU and VMEM shares of the counted
+divided by ``peak_memory_bw_gbps``. Compute SOL is the larger of FP32 VALU
+FLOP/s over ``peak_fp32_tflops`` and the MFMA pipe busy percent, as NCU's
+SM throughput is the busiest pipe. VALU and VMEM shares of the counted
 instructions stay on ``valu_utilization_pct`` and ``memory_bound_pct``.
 They are not percent of peak and are not the efficiency number.
-A profile that has no ``compute_sol_pct`` is ``unknown``: memory SOL stays
+A profile that has no compute SOL is ``unknown``: memory SOL stays
 in the result, and it does not set efficiency or the roofline flag.
 
 The result uses the same fields as
@@ -139,8 +141,12 @@ class ROCmRooflineAnalyzer:
 
         # compute_sol_pct is percent of peak when a caller already measured
         # it. The instruction mix is a different field and is not copied here.
-        compute_measured = "compute_sol_pct" in rocm_metrics
-        compute_sol = float(rocm_metrics["compute_sol_pct"]) if compute_measured else 0.0
+        if "compute_sol_pct" in rocm_metrics:
+            compute_value: float | None = float(rocm_metrics["compute_sol_pct"])
+        else:
+            compute_value = _compute_sol_from_counters(rocm_metrics)
+        compute_measured = compute_value is not None
+        compute_sol = compute_value if compute_value is not None else 0.0
         traffic_sol = _memory_sol_from_traffic(rocm_metrics)
         memory_from_traffic = traffic_sol is not None
         # A caller-supplied memory_sol_pct is a measured number, but it is
@@ -299,17 +305,39 @@ def _memory_sol_from_traffic(metrics: dict[str, Any]) -> float | None:
     return min(100.0, 100.0 * achieved_gbps / peak_gbps)
 
 
-def with_peak_bandwidth(
+def _compute_sol_from_counters(metrics: dict[str, Any]) -> float | None:
+    """Percent of peak from FP32 VALU FLOP/s and the MFMA busy percent.
+
+    Both sides are needed. A missing counter or peak returns None, because a
+    partial maximum would report a VALU-bound kernel as idle.
+    """
+    flops = metrics.get("valu_fp32_flops")
+    mfma_util = metrics.get("mfma_util_pct")
+    peak_tflops = metrics.get("peak_fp32_tflops")
+    duration_ms = metrics.get("duration_ms")
+    if None in (flops, mfma_util, peak_tflops, duration_ms):
+        return None
+    try:
+        achieved_tflops = float(flops) / (float(duration_ms) / 1000.0) / 1e12
+        valu_sol = 100.0 * achieved_tflops / float(peak_tflops)
+        return min(100.0, max(valu_sol, float(mfma_util)))
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+_PEAK_SPEC_KEYS = ("peak_memory_bw_gbps", "peak_fp32_tflops")
+
+
+def with_peak_specs(
     metrics: dict[str, Any], gpu_specs: dict[str, Any] | None
 ) -> dict[str, Any]:
-    """Copy ``peak_memory_bw_gbps`` onto profiler metrics when the spec has it."""
-    if not gpu_specs or metrics.get("peak_memory_bw_gbps") is not None:
-        return metrics
-    peak = gpu_specs.get("peak_memory_bw_gbps")
-    if peak is None:
+    """Copy the spec's peak bandwidth and FP32 TFLOPS onto profiler metrics."""
+    if not gpu_specs:
         return metrics
     stamped = dict(metrics)
-    stamped["peak_memory_bw_gbps"] = peak
+    for key in _PEAK_SPEC_KEYS:
+        if stamped.get(key) is None and gpu_specs.get(key) is not None:
+            stamped[key] = gpu_specs[key]
     return stamped
 
 

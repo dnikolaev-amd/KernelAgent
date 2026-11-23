@@ -37,6 +37,7 @@ from kernel_perf_agent.kernel_opt.profiler.rocprof_profiler import (
 from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import (
     ROCmRooflineAnalyzer,
     ROCmRooflineConfig,
+    with_peak_specs,
 )
 from triton_kernel_agent.opt_worker_component.orchestrator.optimization_orchestrator import (
     OptimizationOrchestrator,
@@ -729,6 +730,146 @@ def test_pmc_keeps_the_last_dispatch_of_the_profiled_kernel(tmp_path):
     assert metrics["sq_insts_valu"] == 250.0
 
 
+def _merged_metrics(tmp_path, counters: dict[str, float]) -> dict:
+    stats = tmp_path / "stats.csv"
+    pmc = tmp_path / "pmc.csv"
+    stats.write_text(
+        "Name,Calls,TotalDurationNs,AverageNs,Percentage\ntriton_k,1,100000,100000,100\n"
+    )
+    Path(str(stats) + "_kernel_trace.csv").write_text(
+        "Kind,Kernel_Name,Start_Timestamp,End_Timestamp\n"
+        "KERNEL_DISPATCH,triton_k,0,100000\n"
+    )
+    pmc.write_text(
+        "Dispatch_Id,Kernel_Name,Counter_Name,Counter_Value\n"
+        + "".join(f"1,triton_k,{name},{value}\n" for name, value in counters.items())
+    )
+    return _merge_rocprof_outputs(stats, pmc)
+
+
+@pytest.mark.parametrize(
+    "counters,flops",
+    [
+        pytest.param({"SQ_INSTS_VALU_FLOPS_FP32": 134217728}, 8589934592, id="gfx950"),
+        pytest.param(
+            {
+                "SQ_INSTS_VALU_ADD_F32": 10,
+                "SQ_INSTS_VALU_MUL_F32": 20,
+                "SQ_INSTS_VALU_FMA_F32": 67108864,
+            },
+            64 * (10 + 20 + 2 * 67108864),
+            id="gfx90a",
+        ),
+    ],
+)
+def test_compute_counters_become_fp32_flops_and_mfma_util(tmp_path, counters, flops):
+    metrics = _merged_metrics(tmp_path, {**counters, "MfmaUtil": 17.5})
+    assert metrics["valu_fp32_flops"] == flops
+    assert metrics["mfma_util_pct"] == 17.5
+
+
+def test_missing_compute_counters_are_not_zero(tmp_path):
+    metrics = _merged_metrics(
+        tmp_path, {"SQ_INSTS_VALU_FMA_F32": 5, "SQ_INSTS_VALU": 9}
+    )
+    assert "valu_fp32_flops" not in metrics
+    assert "mfma_util_pct" not in metrics
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_failed_compute_pass_does_not_fail_the_profile(tmp_path, exit_code):
+    bin_path = _fake_rocprof(
+        tmp_path / "rocprofv3",
+        "import sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "out = Path(args[args.index('-o') + 1])\n"
+        "if out.name.endswith('_pass6_0'):\n"
+        f"    raise SystemExit({exit_code})\n"
+        "out.with_name(out.name + '_counter_collection.csv').write_text(\n"
+        "    'Counter_Name,Counter_Value\\nSQ_WAVES,1\\n'\n"
+        ")\n",
+    )
+    pmc = tmp_path / "pmc.csv"
+    _run_rocprofv3_pmc_passes(
+        rocprof_bin=bin_path,
+        benchmark_script=tmp_path / "bench.py",
+        workdir=tmp_path,
+        out_csv=pmc,
+        python_executable=sys.executable,
+        env={},
+        timeout=30,
+    )
+    text = Path(str(pmc) + "_counter_collection.csv").read_text()
+    assert "SQ_WAVES,1" in text
+    assert "MfmaUtil" not in text
+
+
+def test_compute_pass_counters_reach_the_merged_csv(tmp_path):
+    bin_path = _fake_rocprof(
+        tmp_path / "rocprofv3",
+        "import sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "out = Path(args[args.index('-o') + 1])\n"
+        "text = Path(args[args.index('-i') + 1]).read_text()\n"
+        "name = 'MfmaUtil' if 'MfmaUtil' in text else 'SQ_WAVES'\n"
+        "out.with_name(out.name + '_counter_collection.csv').write_text(\n"
+        "    f'Counter_Name,Counter_Value\\n{name},3\\n'\n"
+        ")\n",
+    )
+    pmc = tmp_path / "pmc.csv"
+    _run_rocprofv3_pmc_passes(
+        rocprof_bin=bin_path,
+        benchmark_script=tmp_path / "bench.py",
+        workdir=tmp_path,
+        out_csv=pmc,
+        python_executable=sys.executable,
+        env={},
+        timeout=30,
+    )
+    assert "MfmaUtil,3" in Path(str(pmc) + "_counter_collection.csv").read_text()
+
+
+@pytest.mark.parametrize(
+    "counters,sol",
+    [
+        pytest.param({"valu_fp32_flops": 7.2e9, "mfma_util_pct": 5.0}, 50.0, id="valu"),
+        pytest.param({"valu_fp32_flops": 7.2e9, "mfma_util_pct": 80.0}, 80.0, id="mfma"),
+        pytest.param({"valu_fp32_flops": 1e12, "mfma_util_pct": 0.0}, 100.0, id="clamp"),
+    ],
+)
+def test_compute_sol_is_the_busier_of_valu_flops_and_mfma(counters, sol):
+    metrics = {"duration_ms": 1.0, "peak_fp32_tflops": 14.4, **counters}
+    result = ROCmRooflineAnalyzer().analyze(ncu_metrics=metrics)
+    assert result.compute_sol_measured is True
+    assert result.compute_sol_pct == pytest.approx(sol)
+    assert result.efficiency_pct == pytest.approx(sol)
+
+
+@pytest.mark.parametrize(
+    "drop", ["valu_fp32_flops", "mfma_util_pct", "peak_fp32_tflops", "duration_ms"]
+)
+def test_compute_sol_needs_every_input(drop):
+    metrics = {
+        "valu_fp32_flops": 7.2e9,
+        "mfma_util_pct": 5.0,
+        "peak_fp32_tflops": 14.4,
+        "duration_ms": 1.0,
+    }
+    del metrics[drop]
+    result = ROCmRooflineAnalyzer().analyze(ncu_metrics=metrics)
+    assert result.compute_sol_measured is False
+    assert result.bottleneck == "unknown"
+
+
+def test_with_peak_specs_copies_bandwidth_and_fp32_peak():
+    specs = {"peak_memory_bw_gbps": 8000, "peak_fp32_tflops": 144.2}
+    stamped = with_peak_specs({"duration_ms": 1.0, "peak_fp32_tflops": 1.0}, specs)
+    assert stamped["peak_memory_bw_gbps"] == 8000
+    assert stamped["peak_fp32_tflops"] == 1.0
+
+
 def test_stats_csv_without_kernel_trace_is_not_a_profile(tmp_path):
     stats = tmp_path / "stats.csv"
     pmc = tmp_path / "pmc.csv"
@@ -1012,9 +1153,9 @@ def test_rocprofv3_uses_long_output_format(tmp_path):
     _run_rocprof_pmc(out_csv=pmc, **shared)
     metrics = _merge_rocprof_outputs(stats, pmc)
     assert metrics["duration_ms"] == pytest.approx(0.1)
-    # Four passes report SQ_WAVES. The gfx942 EA names write nothing, so the
+    # Five passes report SQ_WAVES. The gfx942 EA names write nothing, so the
     # gfx90a names are collected instead.
-    assert metrics["sq_waves"] == 16.0
+    assert metrics["sq_waves"] == 20.0
     assert metrics["tcc_ea_rdreq"] == 11.0
     assert metrics["tcc_ea_wrreq"] == 7.0
 
