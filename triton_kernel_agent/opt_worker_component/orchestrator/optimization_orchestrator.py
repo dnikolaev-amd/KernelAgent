@@ -1082,32 +1082,30 @@ class OptimizationOrchestrator:
                 current_kernel, ncu_metrics, round_num, roofline_result
             )
 
+            # Keep the pre-computed category, but take each worker's LLM details
+            # so workers still get different root causes.
             if llm_results:
-                # Create results with pre-computed category but LLM-generated details
-                # This preserves diversity across workers (different bottleneck_id = different root causes)
-                bottleneck_results = [
-                    BottleneckResult(
-                        category=self.bottleneck_override,  # Override with pre-computed
-                        summary=f"Pre-computed: {self.bottleneck_override}-bound kernel",
-                        reasoning=r.reasoning,
-                        root_causes=r.root_causes,
-                        recommended_fixes=r.recommended_fixes,
-                    )
+                details = [
+                    (r.reasoning, r.root_causes, r.recommended_fixes)
                     for r in llm_results
                 ]
             else:
                 self.logger.warning(
                     f"[{round_num}] LLM analysis failed, using empty root_causes/fixes"
                 )
-                bottleneck_results = [
-                    BottleneckResult(
-                        category=self.bottleneck_override,
-                        summary=f"Pre-computed: {self.bottleneck_override}-bound kernel",
-                        reasoning="Classification based on operation arithmetic intensity",
-                        root_causes=[],
-                        recommended_fixes=[],
-                    )
+                details = [
+                    ("Classification based on operation arithmetic intensity", [], [])
                 ]
+            bottleneck_results = [
+                BottleneckResult(
+                    category=self.bottleneck_override,
+                    summary=f"Pre-computed: {self.bottleneck_override}-bound kernel",
+                    reasoning=reasoning,
+                    root_causes=root_causes,
+                    recommended_fixes=fixes,
+                )
+                for reasoning, root_causes, fixes in details
+            ]
         else:
             # Run bottleneck analysis via LLM
             self.logger.info(f"[{round_num}] Analyzing bottleneck...")
