@@ -63,9 +63,7 @@ from utils.config_injectable import config_injectable
 _MANAGER_LEVEL_KEYS = {"verifier", "benchmarker", "worker_runner"}
 
 
-def _specs_for_baseline(
-    gpu_name: str | None, *, rocm: bool
-) -> dict[str, Any] | None:
+def _specs_for_baseline(gpu_name: str | None, *, rocm: bool) -> dict[str, Any] | None:
     """Peak-bandwidth specs for the manager's baseline roofline.
 
     ROCm uses the specs provider so a missing name is detected from the PCI
@@ -416,12 +414,8 @@ class OptimizationManager:
             requested = "rocm" if _uses_rocm_gpu_list(platform) else None
             vendor, detected = _select_gpus(requested)
             if _uses_rocm_gpu_list(platform) and (vendor != "rocm" or not detected):
-                raise RuntimeError(
-                    _requested_platform_error("ROCm", vendor, detected)
-                )
-            if _uses_nvidia_gpu_list(platform) and (
-                vendor != "nvidia" or not detected
-            ):
+                raise RuntimeError(_requested_platform_error("ROCm", vendor, detected))
+            if _uses_nvidia_gpu_list(platform) and (vendor != "nvidia" or not detected):
                 raise RuntimeError(
                     _requested_platform_error("NVIDIA", vendor, detected)
                 )

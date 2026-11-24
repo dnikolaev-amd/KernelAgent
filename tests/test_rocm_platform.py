@@ -235,12 +235,7 @@ def test_omitted_cli_test_timeout_follows_the_platform(tmp_path, monkeypatch):
         )
         == 0
     )
-    assert (
-        pipeline_main(
-            ["--problem", str(problem), "--target-platform", "rocm"]
-        )
-        == 0
-    )
+    assert pipeline_main(["--problem", str(problem), "--target-platform", "rocm"]) == 0
     assert auto_main(["--problem", str(problem), "--target-platform", "rocm"]) == 0
     for seen in (dispatch_seen, pipeline_seen, router_seen):
         assert seen["test_timeout_s"] is None
@@ -278,7 +273,10 @@ def test_kernelagent_route_uses_the_test_timeout(monkeypatch):
             seen.update(kwargs)
 
         def generate_kernel(self, **_kwargs):
-            return {"success": True, "kernel_code": "def kernel_function():\n    return 1\n"}
+            return {
+                "success": True,
+                "kernel_code": "def kernel_function():\n    return 1\n",
+            }
 
         def cleanup(self):
             return None
@@ -1031,7 +1029,9 @@ def test_rocprofv3_pass_without_csv_is_not_collected(tmp_path):
 
 
 def test_rocprof_exit_0_does_not_keep_the_previous_kernel(tmp_path):
-    bin_path = _fake_rocprof(tmp_path / "rocprofv3", "import sys\nraise SystemExit(0)\n")
+    bin_path = _fake_rocprof(
+        tmp_path / "rocprofv3", "import sys\nraise SystemExit(0)\n"
+    )
     stats = tmp_path / "rocprof_round_1_stats.csv"
     pmc = tmp_path / "rocprof_round_1_pmc.csv"
     stats.with_name(stats.name + "_kernel_stats.csv").write_text(
@@ -1166,7 +1166,9 @@ def test_profile_budget_is_shared_by_every_rocprof_command(tmp_path, monkeypatch
 
 
 def test_counter_pass_does_not_start_after_the_budget(tmp_path):
-    bin_path = _fake_rocprof(tmp_path / "rocprofv3", "import sys\nraise SystemExit(0)\n")
+    bin_path = _fake_rocprof(
+        tmp_path / "rocprofv3", "import sys\nraise SystemExit(0)\n"
+    )
     with pytest.raises(subprocess.TimeoutExpired):
         _run_rocprofv3_pmc_passes(
             rocprof_bin=bin_path,
@@ -1340,9 +1342,7 @@ def test_find_amd_smi_beside_python_before_resolved_path(monkeypatch, tmp_path):
         "triton_kernel_agent.platform.rocm.shutil.which",
         lambda _name: "/usr/bin/amd-smi",
     )
-    monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm.sys.executable", str(python)
-    )
+    monkeypatch.setattr("triton_kernel_agent.platform.rocm.sys.executable", str(python))
     assert _find_amd_smi() == str(sibling)
 
 
@@ -1363,9 +1363,7 @@ def test_find_amd_smi_beside_resolved_python_beats_path(monkeypatch, tmp_path):
         "triton_kernel_agent.platform.rocm.shutil.which",
         lambda _name: "/usr/bin/amd-smi",
     )
-    monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm.sys.executable", str(python)
-    )
+    monkeypatch.setattr("triton_kernel_agent.platform.rocm.sys.executable", str(python))
     assert _find_amd_smi() == str(resolved)
 
 
@@ -1379,9 +1377,7 @@ def test_amd_smi_path_beats_opt_rocm_when_no_sibling(monkeypatch, tmp_path):
         "triton_kernel_agent.platform.rocm.shutil.which",
         lambda name: "/usr/bin/amd-smi" if name == "amd-smi" else None,
     )
-    monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm.sys.executable", str(python)
-    )
+    monkeypatch.setattr("triton_kernel_agent.platform.rocm.sys.executable", str(python))
     real_is_file = Path.is_file
 
     def is_file(self):
@@ -1402,9 +1398,7 @@ def test_find_amd_smi_uses_opt_rocm_bin(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "triton_kernel_agent.platform.rocm.shutil.which", lambda _name: None
     )
-    monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm.sys.executable", str(python)
-    )
+    monkeypatch.setattr("triton_kernel_agent.platform.rocm.sys.executable", str(python))
     real_is_file = Path.is_file
 
     def is_file(self):
@@ -1653,6 +1647,7 @@ def test_mixed_node_uses_nvidia_unless_hip_visible_devices(monkeypatch):
     with pytest.raises(RuntimeError, match="conflicts"):
         _detect_gpus()
 
+
 def test_path_binaries_use_nvidia_unless_hip_visible_devices(monkeypatch, tmp_path):
     """Run fake ``nvidia-smi`` and ``amd-smi`` from ``PATH``.
 
@@ -1714,12 +1709,8 @@ def test_no_listed_gpu_stops(monkeypatch, tmp_path):
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     _hide_rocm_masks(monkeypatch)
-    monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm._find_amd_smi", lambda: None
-    )
-    monkeypatch.setattr(
-        "triton_kernel_agent.opt_manager._query_smi", lambda argv: None
-    )
+    monkeypatch.setattr("triton_kernel_agent.platform.rocm._find_amd_smi", lambda: None)
+    monkeypatch.setattr("triton_kernel_agent.opt_manager._query_smi", lambda argv: None)
     with pytest.raises(RuntimeError, match="no GPU visible"):
         OptimizationManager(
             strategy="greedy",
@@ -1824,9 +1815,7 @@ def test_rocm_worker_process_pins_and_forces_target_platform(monkeypatch, tmp_pa
         def optimize_kernel(self, **kwargs):
             return True, "kernel", {"best_time_ms": 1.0}
 
-    monkeypatch.setattr(
-        "triton_kernel_agent.opt_worker.OptimizationWorker", FakeWorker
-    )
+    monkeypatch.setattr("triton_kernel_agent.opt_worker.OptimizationWorker", FakeWorker)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "2,0")
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
@@ -1913,7 +1902,9 @@ def test_baseline_specs_come_from_detection(tmp_path, monkeypatch):
         _mgr_profiler=MemoryOnlyProfiler(),
         _mgr_roofline=ROCmRooflineAnalyzer(),
     )
-    parent = SimpleNamespace(program_id="parent", kernel_code="def kernel():\n    pass\n")
+    parent = SimpleNamespace(
+        program_id="parent", kernel_code="def kernel():\n    pass\n"
+    )
     try:
         OptimizationManager._populate_baseline_cache_uncached(
             manager, [{"parent": parent}], tmp_path / "problem.py", 1
@@ -1956,7 +1947,9 @@ def test_unknown_device_id_stops_baseline_cache(tmp_path, monkeypatch):
         _mgr_profiler=Profiler(),
         _mgr_roofline=ROCmRooflineAnalyzer(),
     )
-    parent = SimpleNamespace(program_id="parent", kernel_code="def kernel():\n    pass\n")
+    parent = SimpleNamespace(
+        program_id="parent", kernel_code="def kernel():\n    pass\n"
+    )
     with pytest.raises(ValueError, match="0x74a5"):
         OptimizationManager._populate_baseline_cache_uncached(
             manager, [{"parent": parent}], tmp_path / "problem.py", 1
@@ -2142,16 +2135,12 @@ def test_cuda_visible_devices_without_nvidia_smi_keeps_amd(monkeypatch, tmp_path
     assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
 
 
-def test_explicit_nvidia_without_listed_gpus_does_not_invent_one(
-    monkeypatch, tmp_path
-):
+def test_explicit_nvidia_without_listed_gpus_does_not_invent_one(monkeypatch, tmp_path):
     from triton_kernel_agent.opt_manager import OptimizationManager
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     _hide_rocm_masks(monkeypatch)
-    monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm._find_amd_smi", lambda: None
-    )
+    monkeypatch.setattr("triton_kernel_agent.platform.rocm._find_amd_smi", lambda: None)
     monkeypatch.setattr("triton_kernel_agent.opt_manager._query_smi", lambda argv: None)
     with pytest.raises(
         RuntimeError, match="NVIDIA platform was requested but no devices are visible"
@@ -2175,9 +2164,7 @@ def test_noop_platform_does_not_need_a_gpu(monkeypatch, tmp_path):
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     _hide_rocm_masks(monkeypatch)
-    monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm._find_amd_smi", lambda: None
-    )
+    monkeypatch.setattr("triton_kernel_agent.platform.rocm._find_amd_smi", lambda: None)
     monkeypatch.setattr("triton_kernel_agent.opt_manager._query_smi", lambda argv: None)
 
     dry = OptimizationManager(

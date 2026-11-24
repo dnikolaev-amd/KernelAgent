@@ -153,9 +153,7 @@ def _find_rocprof() -> str:
     bundled = Path("/opt/rocm/bin/rocprofv3")
     if bundled.is_file():
         return str(bundled)
-    raise FileNotFoundError(
-        "rocprofv3 not found. Install ROCm 10.1 or later."
-    )
+    raise FileNotFoundError("rocprofv3 not found. Install ROCm 10.1 or later.")
 
 
 def profile_triton_kernel_rocm(
@@ -423,9 +421,7 @@ def _run_rocprofv3_pmc_passes(
                 )
                 continue
             if not _created_by_this_run(csv_path):
-                failure = (
-                    f"rocprof PMC pass {index + 1} exited 0 but wrote no {csv_path.name}"
-                )
+                failure = f"rocprof PMC pass {index + 1} exited 0 but wrote no {csv_path.name}"
                 continue
             with csv_path.open(newline="") as handle:
                 rows = list(csv.reader(handle))

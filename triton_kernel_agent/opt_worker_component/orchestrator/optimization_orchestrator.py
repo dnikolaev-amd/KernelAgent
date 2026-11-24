@@ -232,10 +232,7 @@ def synthetic_rocm_bottleneck(category: str, reason: str) -> BottleneckResult:
         "Apply conservative AMD-friendly tuning without profiler counters, "
         "and do not profile again in this analysis step."
     )
-    tuning = (
-        "Tune BLOCK sizes, num_warps, and num_stages for AMD. The wavefront "
-        "is 64."
-    )
+    tuning = "Tune BLOCK sizes, num_warps, and num_stages for AMD. The wavefront is 64."
     return BottleneckResult(
         category=category,
         summary=summaries[reason],
@@ -310,9 +307,7 @@ def _sol_log_clause(result: Any) -> str:
         return "SOL not measured"
     if not getattr(result, "compute_sol_measured", True):
         return f"{result.bottleneck}, {sol_text}"
-    return (
-        f"{result.bottleneck}-bound, {result.efficiency_pct:.1f}% SOL ({sol_text})"
-    )
+    return f"{result.bottleneck}-bound, {result.efficiency_pct:.1f}% SOL ({sol_text})"
 
 
 def _metrics_with_peak(
@@ -778,15 +773,15 @@ class OptimizationOrchestrator:
                 current_attempt.compute_sol_measured = bool(
                     new_kernel_metrics.get("compute_sol_measured", True)
                 )
-                current_attempt.compute_sol_pct = new_kernel_metrics.get(
-                    "compute_sol_pct", 0.0
-                ) or 0.0
+                current_attempt.compute_sol_pct = (
+                    new_kernel_metrics.get("compute_sol_pct", 0.0) or 0.0
+                )
                 current_attempt.memory_sol_measured = bool(
                     new_kernel_metrics.get("memory_sol_measured", True)
                 )
-                current_attempt.memory_sol_pct = new_kernel_metrics.get(
-                    "memory_sol_pct", 0.0
-                ) or 0.0
+                current_attempt.memory_sol_pct = (
+                    new_kernel_metrics.get("memory_sol_pct", 0.0) or 0.0
+                )
                 current_attempt.combined_sol_pct = new_sol
 
             # Add attempt to history
@@ -962,9 +957,7 @@ class OptimizationOrchestrator:
             bottleneck = baseline_metrics.get("bottleneck", "unknown")
             compute_sol = baseline_metrics.get("compute_sol_pct", 0.0) or 0.0
             memory_sol = baseline_metrics.get("memory_sol_pct", 0.0) or 0.0
-            compute_measured = bool(
-                baseline_metrics.get("compute_sol_measured", True)
-            )
+            compute_measured = bool(baseline_metrics.get("compute_sol_measured", True))
             sol_text = _sol_details(
                 compute_sol,
                 memory_sol,
@@ -1048,9 +1041,11 @@ class OptimizationOrchestrator:
                         f"[{round_num}] ROCm profiling unavailable; using synthetic fallback bottleneck analysis"
                     )
                     synthetic_category = self.bottleneck_override or "underutilized"
-                    return [
-                        synthetic_rocm_bottleneck(synthetic_category, "failure")
-                    ], None, None
+                    return (
+                        [synthetic_rocm_bottleneck(synthetic_category, "failure")],
+                        None,
+                        None,
+                    )
                 self.logger.warning(f"[{round_num}] Profiling failed")
                 return None, None, None
 
@@ -1062,9 +1057,11 @@ class OptimizationOrchestrator:
                         f"[{round_num}] ROCm profiling returned no metrics; using synthetic fallback bottleneck analysis"
                     )
                     synthetic_category = self.bottleneck_override or "underutilized"
-                    return [
-                        synthetic_rocm_bottleneck(synthetic_category, "empty")
-                    ], None, None
+                    return (
+                        [synthetic_rocm_bottleneck(synthetic_category, "empty")],
+                        None,
+                        None,
+                    )
                 return None, None, ncu_metrics
 
         # Run roofline analysis. NCU is nested by kernel name; rocprof is flat.

@@ -232,9 +232,7 @@ class ROCmRooflineAnalyzer:
             and memory_sol < threshold
         ):
             return "underutilized"
-        if memory_measured and (
-            not compute_measured or memory_sol >= compute_sol
-        ):
+        if memory_measured and (not compute_measured or memory_sol >= compute_sol):
             return "memory"
         return "compute"
 

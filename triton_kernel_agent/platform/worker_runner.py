@@ -159,16 +159,12 @@ def _optimization_worker_process(
 
 def nvidia_worker_process(*args: Any) -> None:
     """Picklable NVIDIA worker target. The pin is not part of the arg tuple."""
-    _optimization_worker_process(
-        *args, pin=pin_nvidia_worker, target_platform=None
-    )
+    _optimization_worker_process(*args, pin=pin_nvidia_worker, target_platform=None)
 
 
 def rocm_worker_process(*args: Any) -> None:
     """Picklable ROCm worker target. ``target_platform`` stays ``rocm``."""
-    _optimization_worker_process(
-        *args, pin=pin_rocm_worker, target_platform="rocm"
-    )
+    _optimization_worker_process(*args, pin=pin_rocm_worker, target_platform="rocm")
 
 
 class DeviceWorkerRunner(WorkerRunner):
