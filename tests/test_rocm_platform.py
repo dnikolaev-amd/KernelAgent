@@ -679,30 +679,32 @@ def test_busier_helper_kernel_is_the_profiled_dispatch(tmp_path):
     assert metrics["sq_insts_valu"] == 40.0
 
 
-def test_rocclr_copy_does_not_win_the_profiled_dispatch(tmp_path):
+@pytest.mark.parametrize(
+    "runtime_kernel", ["__amd_rocclr_copyBuffer", "void at::native::elementwise"]
+)
+def test_runtime_kernel_does_not_win_the_profiled_dispatch(tmp_path, runtime_kernel):
     stats = tmp_path / "stats.csv"
     pmc = tmp_path / "pmc.csv"
-    # The copy has more total time than the Triton kernel.
+    # The runtime kernel has more total time than the Triton kernel.
     stats.write_text(
         "Name,Calls,TotalDurationNs,AverageNs,Percentage\n"
-        "__amd_rocclr_copyBuffer,1,2000000,2000000,70\n"
-        "__amd_rocclr_fillBufferAligned,1,400000,400000,14\n"
-        "triton_add,4,400000,100000,16\n"
+        f"{runtime_kernel},1,2000000,2000000,83\n"
+        "triton_add,4,400000,100000,17\n"
     )
     Path(str(stats) + "_kernel_trace.csv").write_text(
         "Kind,Kernel_Name,Start_Timestamp,End_Timestamp\n"
-        "KERNEL_DISPATCH,__amd_rocclr_copyBuffer,0,2000000\n"
+        f"KERNEL_DISPATCH,{runtime_kernel},0,2000000\n"
         "KERNEL_DISPATCH,triton_add,2000000,2100000\n"
         "KERNEL_DISPATCH,triton_add,2100000,2200000\n"
     )
     pmc.write_text(
         "Dispatch_Id,Kernel_Name,Counter_Name,Counter_Value\n"
-        "1,__amd_rocclr_copyBuffer,SQ_INSTS_VALU,1\n"
+        f"1,{runtime_kernel},SQ_INSTS_VALU,1\n"
         "2,triton_add,SQ_INSTS_VALU,10\n"
         "3,triton_add,SQ_INSTS_VALU,80\n"
     )
     metrics = _merge_rocprof_outputs(stats, pmc)
-    # Last triton_add is 100000 ns. The longer copy is not the duration.
+    # Last triton_add is 100000 ns. The longer runtime kernel is not the duration.
     assert metrics["duration_ms"] == pytest.approx(0.1)
     assert metrics["sq_insts_valu"] == 80.0
 
@@ -776,47 +778,27 @@ def test_missing_compute_counters_are_not_zero(tmp_path):
     assert "mfma_util_pct" not in metrics
 
 
-@pytest.mark.parametrize("exit_code", [0, 1])
-def test_failed_compute_pass_does_not_fail_the_profile(tmp_path, exit_code):
+def _run_pmc_passes_with_compute_script(
+    tmp_path, compute_source: str, timeout: int = 30
+):
+    """Run every PMC pass with a fake rocprofv3.
+
+    ``compute_source`` is the fake's body for the compute pass, which is the
+    one that asks for MfmaUtil. It drops ``compute_pass_ran`` first.
+    """
     bin_path = _fake_rocprof(
         tmp_path / "rocprofv3",
-        "import sys\n"
-        "from pathlib import Path\n"
-        "args = sys.argv[1:]\n"
-        "out = Path(args[args.index('-o') + 1])\n"
-        "if out.name.endswith('_pass6_0'):\n"
-        f"    raise SystemExit({exit_code})\n"
-        "out.with_name(out.name + '_counter_collection.csv').write_text(\n"
-        "    'Counter_Name,Counter_Value\\nSQ_WAVES,1\\n'\n"
-        ")\n",
-    )
-    pmc = tmp_path / "pmc.csv"
-    _run_rocprofv3_pmc_passes(
-        rocprof_bin=bin_path,
-        benchmark_script=tmp_path / "bench.py",
-        workdir=tmp_path,
-        out_csv=pmc,
-        python_executable=sys.executable,
-        env={},
-        timeout=30,
-    )
-    text = Path(str(pmc) + "_counter_collection.csv").read_text()
-    assert "SQ_WAVES,1" in text
-    assert "MfmaUtil" not in text
-
-
-def test_compute_pass_counters_reach_the_merged_csv(tmp_path):
-    bin_path = _fake_rocprof(
-        tmp_path / "rocprofv3",
-        "import sys\n"
+        "import sys, time\n"
         "from pathlib import Path\n"
         "args = sys.argv[1:]\n"
         "out = Path(args[args.index('-o') + 1])\n"
         "text = Path(args[args.index('-i') + 1]).read_text()\n"
-        "name = 'MfmaUtil' if 'MfmaUtil' in text else 'SQ_WAVES'\n"
-        "out.with_name(out.name + '_counter_collection.csv').write_text(\n"
-        "    f'Counter_Name,Counter_Value\\n{name},3\\n'\n"
-        ")\n",
+        "dest = out.with_name(out.name + '_counter_collection.csv')\n"
+        "if 'MfmaUtil' in text:\n"
+        "    (out.parent / 'compute_pass_ran').write_text('1')\n"
+        + compute_source
+        + "else:\n"
+        "    dest.write_text('Counter_Name,Counter_Value\\nSQ_WAVES,1\\n')\n",
     )
     pmc = tmp_path / "pmc.csv"
     _run_rocprofv3_pmc_passes(
@@ -826,17 +808,52 @@ def test_compute_pass_counters_reach_the_merged_csv(tmp_path):
         out_csv=pmc,
         python_executable=sys.executable,
         env={},
-        timeout=30,
+        timeout=timeout,
     )
-    assert "MfmaUtil,3" in Path(str(pmc) + "_counter_collection.csv").read_text()
+    return Path(str(pmc) + "_counter_collection.csv")
+
+
+@pytest.mark.parametrize(
+    "compute_source",
+    [
+        pytest.param("    raise SystemExit(0)\n", id="exit-0-without-csv"),
+        pytest.param("    raise SystemExit(1)\n", id="nonzero-exit"),
+        pytest.param(
+            "    dest.write_text('Counter_Name,Counter_Value\\n')\n", id="header-only"
+        ),
+    ],
+)
+def test_failed_compute_pass_does_not_fail_the_profile(tmp_path, compute_source):
+    merged = _run_pmc_passes_with_compute_script(tmp_path, compute_source)
+    assert (tmp_path / "compute_pass_ran").is_file()
+    assert "SQ_WAVES,1" in merged.read_text()
+
+
+def test_compute_pass_counters_reach_the_merged_csv(tmp_path):
+    merged = _run_pmc_passes_with_compute_script(
+        tmp_path, "    dest.write_text('Counter_Name,Counter_Value\\nMfmaUtil,3\\n')\n"
+    )
+    assert "MfmaUtil,3" in merged.read_text()
+
+
+def test_compute_pass_timeout_is_not_skipped(tmp_path):
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        _run_pmc_passes_with_compute_script(tmp_path, "    time.sleep(30)\n", timeout=1)
+    assert (tmp_path / "compute_pass_ran").is_file()
+    assert time.monotonic() - started < 15
 
 
 @pytest.mark.parametrize(
     "counters,sol",
     [
         pytest.param({"valu_fp32_flops": 7.2e9, "mfma_util_pct": 5.0}, 50.0, id="valu"),
-        pytest.param({"valu_fp32_flops": 7.2e9, "mfma_util_pct": 80.0}, 80.0, id="mfma"),
-        pytest.param({"valu_fp32_flops": 1e12, "mfma_util_pct": 0.0}, 100.0, id="clamp"),
+        pytest.param(
+            {"valu_fp32_flops": 7.2e9, "mfma_util_pct": 80.0}, 80.0, id="mfma"
+        ),
+        pytest.param(
+            {"valu_fp32_flops": 1e12, "mfma_util_pct": 0.0}, 100.0, id="clamp"
+        ),
     ],
 )
 def test_compute_sol_is_the_busier_of_valu_flops_and_mfma(counters, sol):
@@ -863,11 +880,103 @@ def test_compute_sol_needs_every_input(drop):
     assert result.bottleneck == "unknown"
 
 
-def test_with_peak_specs_copies_bandwidth_and_fp32_peak():
+def test_with_peak_specs_copies_missing_peaks_and_keeps_measured_ones():
     specs = {"peak_memory_bw_gbps": 8000, "peak_fp32_tflops": 144.2}
-    stamped = with_peak_specs({"duration_ms": 1.0, "peak_fp32_tflops": 1.0}, specs)
-    assert stamped["peak_memory_bw_gbps"] == 8000
-    assert stamped["peak_fp32_tflops"] == 1.0
+    assert with_peak_specs({}, specs) == specs
+    assert with_peak_specs({"peak_fp32_tflops": 1.0}, specs) == {
+        "peak_memory_bw_gbps": 8000,
+        "peak_fp32_tflops": 1.0,
+    }
+    assert with_peak_specs({"duration_ms": 1.0}, None) == {"duration_ms": 1.0}
+
+
+def test_caller_supplied_compute_sol_beats_the_counters():
+    metrics = {
+        "compute_sol_pct": 12.0,
+        "valu_fp32_flops": 1e12,
+        "mfma_util_pct": 90.0,
+        "peak_fp32_tflops": 14.4,
+        "duration_ms": 1.0,
+    }
+    assert ROCmRooflineAnalyzer().analyze(ncu_metrics=metrics).compute_sol_pct == 12.0
+
+
+@pytest.mark.parametrize(
+    "flops,fetch_kb,efficiency,bottleneck,at_roofline",
+    [
+        pytest.param(2e9, 585937.5, 60.0, "memory", False, id="memory-above-compute"),
+        pytest.param(9e9, 585937.5, 90.0, "compute", True, id="compute-at-roofline"),
+        pytest.param(2e9, None, 20.0, "compute", False, id="memory-unmeasured"),
+    ],
+)
+def test_counter_compute_sol_sets_efficiency_and_bottleneck(
+    flops, fetch_kb, efficiency, bottleneck, at_roofline
+):
+    metrics = {
+        "valu_fp32_flops": flops,
+        "mfma_util_pct": 0.0,
+        "peak_fp32_tflops": 10.0,
+        "duration_ms": 1.0,
+    }
+    if fetch_kb is not None:
+        metrics.update({"fetch_size_kb": fetch_kb, "peak_memory_bw_gbps": 1000})
+    result = ROCmRooflineAnalyzer().analyze(ncu_metrics=metrics)
+    assert result.efficiency_pct == pytest.approx(efficiency)
+    assert result.bottleneck == bottleneck
+    assert result.at_roofline is at_roofline
+
+
+@pytest.mark.parametrize("zero", ["duration_ms", "peak_fp32_tflops"])
+def test_zero_duration_or_peak_leaves_compute_sol_unmeasured(zero):
+    metrics = {
+        "valu_fp32_flops": 2e9,
+        "mfma_util_pct": 5.0,
+        "peak_fp32_tflops": 10.0,
+        "duration_ms": 1.0,
+        zero: 0.0,
+    }
+    result = ROCmRooflineAnalyzer().analyze(ncu_metrics=metrics)
+    assert result.compute_sol_measured is False
+    assert result.bottleneck == "unknown"
+
+
+def test_l2_hit_rate_and_vmem_share_come_from_counters(tmp_path):
+    metrics = _merged_metrics(
+        tmp_path,
+        {
+            "TCC_HIT_sum": 8,
+            "TCC_MISS_sum": 2,
+            "SQ_INSTS_VALU": 60,
+            "SQ_INSTS_VMEM_RD": 30,
+            "SQ_INSTS_VMEM_WR": 10,
+        },
+    )
+    assert metrics["tcc_cache_hit_rate_pct"] == pytest.approx(80.0)
+    assert metrics["valu_utilization_pct"] == pytest.approx(60.0)
+    assert metrics["memory_bound_pct"] == pytest.approx(40.0)
+    idle = _merged_metrics(tmp_path, {"TCC_HIT_sum": 0, "TCC_MISS_sum": 0})
+    assert idle["tcc_cache_hit_rate_pct"] == 0.0
+
+
+def test_gfx942_ea_names_fill_the_ea_metrics(tmp_path):
+    metrics = _merged_metrics(
+        tmp_path, {"TCC_EA0_RDREQ_sum": 11, "TCC_EA0_WRREQ_sum": 7}
+    )
+    assert metrics["tcc_ea_rdreq"] == 11.0
+    assert metrics["tcc_ea_wrreq"] == 7.0
+
+
+def test_gfx950_flops_counter_wins_over_instruction_counts(tmp_path):
+    metrics = _merged_metrics(
+        tmp_path,
+        {
+            "SQ_INSTS_VALU_FLOPS_FP32": 100,
+            "SQ_INSTS_VALU_ADD_F32": 1,
+            "SQ_INSTS_VALU_MUL_F32": 1,
+            "SQ_INSTS_VALU_FMA_F32": 1,
+        },
+    )
+    assert metrics["valu_fp32_flops"] == 6400
 
 
 def test_stats_csv_without_kernel_trace_is_not_a_profile(tmp_path):
@@ -1128,7 +1237,8 @@ def test_rocprofv3_uses_long_output_format(tmp_path):
         "    text = Path(args[args.index('-i') + 1]).read_text()\n"
         "    if 'TCC_EA0_' in text:\n"
         "        raise SystemExit(0)\n"
-        "    name, value = 'SQ_WAVES', '4'\n"
+        "    name = text.split()[1]\n"
+        "    value = '4' if name == 'SQ_WAVES' else '1'\n"
         "    if 'TCC_EA_RDREQ_sum' in text:\n"
         "        name, value = 'TCC_EA_RDREQ_sum', '11'\n"
         "    elif 'TCC_EA_WRREQ_sum' in text:\n"
@@ -1153,9 +1263,9 @@ def test_rocprofv3_uses_long_output_format(tmp_path):
     _run_rocprof_pmc(out_csv=pmc, **shared)
     metrics = _merge_rocprof_outputs(stats, pmc)
     assert metrics["duration_ms"] == pytest.approx(0.1)
-    # Five passes report SQ_WAVES. The gfx942 EA names write nothing, so the
-    # gfx90a names are collected instead.
-    assert metrics["sq_waves"] == 20.0
+    # The gfx942 EA names write nothing, so the gfx90a names are collected
+    # instead.
+    assert metrics["sq_waves"] == 4.0
     assert metrics["tcc_ea_rdreq"] == 11.0
     assert metrics["tcc_ea_wrreq"] == 7.0
 
@@ -1719,6 +1829,7 @@ def test_rocm_worker_process_pins_and_forces_target_platform(monkeypatch, tmp_pa
     )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "2,0")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
     shared = {"target_platform": "cuda"}
     problem = tmp_path / "problem.py"
     problem.write_text("def ref():\n    return 0\n")
