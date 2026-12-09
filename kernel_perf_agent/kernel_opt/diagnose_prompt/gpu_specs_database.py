@@ -192,7 +192,10 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "name": "AMD Instinct MI300X",
         "architecture": "CDNA3",
         "gfx_target": "gfx942",
-        "peak_fp32_tflops": 163.4,
+        "peak_fp32_tflops": 81.7,  # non-packed FP32
+        "peak_fp64_tflops": 81.7,  # vector FP64
+        "peak_fp16_vector_tflops": 81.7,  # non-packed; a packed FMA counts once
+        "fp32_packed_tflops": 163.4,  # packed FP32 (2x vector)
         "peak_fp16_tflops": 1307.4,  # BF16/FP16 matrix (without sparsity)
         "peak_bf16_tflops": 1307.4,
         "peak_memory_bw_gbps": 5300,  # 5.3 TB/s HBM3
@@ -213,7 +216,10 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "name": "AMD Instinct MI300A",
         "architecture": "CDNA3",
         "gfx_target": "gfx942",
-        "peak_fp32_tflops": 122.6,
+        "peak_fp32_tflops": 61.3,  # non-packed FP32
+        "peak_fp64_tflops": 61.3,  # vector FP64
+        "peak_fp16_vector_tflops": 61.3,  # non-packed; a packed FMA counts once
+        "fp32_packed_tflops": 122.6,  # packed FP32 (2x vector)
         "peak_fp16_tflops": 980.6,
         "peak_bf16_tflops": 980.6,
         "peak_memory_bw_gbps": 5300,  # 5.3 TB/s HBM3, same peak as MI300X
@@ -230,12 +236,15 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "tdp_w": 550,
     },
     # AMD Instinct MI350X (CDNA4 / gfx950)
-    # CDNA 4 whitepaper: 256 CUs, FP32 144.2, FP16/BF16 matrix 2.3 PF.
+    # CDNA 4 whitepaper: 256 CUs, FP32 144.2 packed, FP16/BF16 matrix 2.3 PF.
     "AMD Instinct MI350X": {
         "name": "AMD Instinct MI350X",
         "architecture": "CDNA4",
         "gfx_target": "gfx950",
-        "peak_fp32_tflops": 144.2,
+        "peak_fp32_tflops": 144.2,  # packed FP32; non-packed FP32 is 72.1
+        "fp32_peak_packed": True,  # the gfx950 FLOP counter is exact for packed code
+        "peak_fp64_tflops": 72.1,  # vector FP64
+        "peak_fp16_vector_tflops": 144.2,  # packed; MI350X brochure
         "peak_fp16_tflops": 2300.0,  # 2.3 PF matrix
         "peak_bf16_tflops": 2300.0,
         "peak_memory_bw_gbps": 8000,  # 8 TB/s HBM3E
@@ -257,6 +266,9 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "architecture": "CDNA2",
         "gfx_target": "gfx90a",
         "peak_fp32_tflops": 23.9,
+        "peak_fp64_tflops": 23.9,  # vector FP64 per GCD
+        "peak_fp16_vector_tflops": 23.9,  # non-packed; a packed FMA counts once
+        "fp32_packed_tflops": 47.9,  # packed FP32 per GCD (2x vector)
         "peak_fp16_tflops": 191.5,
         "peak_bf16_tflops": 191.5,
         "peak_memory_bw_gbps": 1638,  # 1.6384 TB/s HBM2e, one GCD
@@ -278,6 +290,9 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "architecture": "CDNA2",
         "gfx_target": "gfx90a",
         "peak_fp32_tflops": 22.6,
+        "peak_fp64_tflops": 22.6,  # vector FP64 per GCD
+        "peak_fp16_vector_tflops": 22.6,  # non-packed; a packed FMA counts once
+        "fp32_packed_tflops": 45.3,  # packed FP32 per GCD (2x vector)
         "peak_fp16_tflops": 181.0,
         "peak_bf16_tflops": 181.0,
         "peak_memory_bw_gbps": 1638,  # 1.6384 TB/s HBM2e, one GCD
@@ -302,6 +317,9 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "architecture": "CDNA2",
         "gfx_target": "gfx90a",
         "peak_fp32_tflops": 22.6,
+        "peak_fp64_tflops": 22.6,  # vector FP64
+        "peak_fp16_vector_tflops": 22.6,  # non-packed; a packed FMA counts once
+        "fp32_packed_tflops": 45.3,  # packed FP32 (2x vector)
         "peak_fp16_tflops": 181.0,
         "peak_bf16_tflops": 181.0,
         "peak_memory_bw_gbps": 1638,  # 1.6384 TB/s HBM2e
@@ -324,7 +342,8 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "name": "AMD Instinct MI100",
         "architecture": "CDNA",
         "gfx_target": "gfx908",
-        "peak_fp32_tflops": 46.1,  # matrix headline; vector FP32 is 23.1
+        "peak_fp32_tflops": 23.1,  # vector FP32; matrix FP32 is 46.1
+        "peak_fp64_tflops": 11.5,  # vector FP64
         "peak_fp16_tflops": 184.6,
         "peak_bf16_tflops": 92.3,
         "peak_memory_bw_gbps": 1229,  # 1.2288 TB/s HBM2

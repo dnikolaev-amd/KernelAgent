@@ -151,11 +151,18 @@ def _format_gpu_specs(gpu_specs: dict[str, Any]) -> str:
         if amd
         else {}
     )
+    if gpu_specs.get("fp32_peak_packed"):
+        label_overrides["Peak FP32 Performance"] = "Peak FP32 Performance (packed)"
     for label, key, unit in GPU_SPEC_FIELDS:
         value = gpu_specs.get(key)
         if value is not None:
             shown = label_overrides.get(label, label)
             lines.append(f"- {shown}: {_fmt_value(value)}{unit}")
+        if key == "peak_fp32_tflops" and gpu_specs.get("fp32_packed_tflops"):
+            packed = gpu_specs["fp32_packed_tflops"]
+            lines.append(
+                f"- Peak FP32 Performance (packed): {_fmt_value(packed)}{unit}"
+            )
 
     confidence = gpu_specs.get("specs_confidence")
     if confidence:

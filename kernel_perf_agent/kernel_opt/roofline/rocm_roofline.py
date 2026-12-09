@@ -17,9 +17,9 @@ ROCm Roofline Analysis using rocprof hardware counters.
 
 NVIDIA NCU reports Speed of Light as percent of peak. rocprof does not.
 Memory SOL is the profiled traffic, ``(FETCH_SIZE + WRITE_SIZE) / duration``,
-divided by ``peak_memory_bw_gbps``. Compute SOL is the larger of FP32 VALU
-FLOP/s over ``peak_fp32_tflops`` and the MFMA pipe busy percent, as NCU's
-SM throughput is the busiest pipe. VALU and VMEM shares of the counted
+divided by ``peak_memory_bw_gbps``. Compute SOL is the largest of the FP16,
+FP32 and FP64 VALU FLOP/s over their spec peaks and the MFMA pipe busy
+percent, as NCU's SM throughput is the busiest pipe. VALU and VMEM shares of the counted
 instructions stay on ``valu_utilization_pct`` and ``memory_bound_pct``.
 They are not percent of peak and are not the efficiency number.
 A profile that has no compute SOL is ``unknown``: memory SOL stays
@@ -303,33 +303,51 @@ def _memory_sol_from_traffic(metrics: dict[str, Any]) -> float | None:
     return min(100.0, 100.0 * achieved_gbps / peak_gbps)
 
 
+_VALU_FLOPS_PEAKS = (
+    ("valu_fp16_flops", "peak_fp16_vector_tflops"),
+    ("valu_fp32_flops", "peak_fp32_tflops"),
+    ("valu_fp64_flops", "peak_fp64_tflops"),
+)
+
+
 def _compute_sol_from_counters(metrics: dict[str, Any]) -> float | None:
-    """Percent of peak from FP32 VALU FLOP/s and the MFMA busy percent.
+    """Percent of peak from VALU FLOP/s per dtype and the MFMA busy percent.
 
-    Both sides are needed. A missing counter or peak returns None, because a
-    partial maximum would report a VALU-bound kernel as idle.
+    A dtype with FLOPs needs its spec peak. Missing peaks or MFMA counters
+    return None, because a partial maximum would report a VALU-bound kernel
+    as idle. The busiest dtype counts.
     """
-    flops = metrics.get("valu_fp32_flops")
     mfma_util = metrics.get("mfma_util_pct")
-    peak_tflops = metrics.get("peak_fp32_tflops")
     duration_ms = metrics.get("duration_ms")
-    if None in (flops, mfma_util, peak_tflops, duration_ms):
+    counted = [key for key, _peak in _VALU_FLOPS_PEAKS if metrics.get(key) is not None]
+    if mfma_util is None or duration_ms is None or not counted:
         return None
-    try:
-        achieved_tflops = float(flops) / (float(duration_ms) / 1000.0) / 1e12
-        valu_sol = 100.0 * achieved_tflops / float(peak_tflops)
-        return min(100.0, max(valu_sol, float(mfma_util)))
-    except (TypeError, ValueError, ZeroDivisionError):
-        return None
+    valu_sol = 0.0
+    for flops_key, peak_key in _VALU_FLOPS_PEAKS:
+        flops = metrics.get(flops_key)
+        if not flops:
+            continue
+        peak_tflops = metrics.get(peak_key)
+        if peak_tflops is None:
+            return None
+        try:
+            achieved_tflops = float(flops) / (float(duration_ms) / 1000.0) / 1e12
+            valu_sol = max(valu_sol, 100.0 * achieved_tflops / float(peak_tflops))
+        except (TypeError, ValueError, ZeroDivisionError):
+            return None
+    return min(100.0, max(valu_sol, float(mfma_util)))
 
 
-_PEAK_SPEC_KEYS = ("peak_memory_bw_gbps", "peak_fp32_tflops")
+_PEAK_SPEC_KEYS = (
+    "peak_memory_bw_gbps",
+    *(peak_key for _flops_key, peak_key in _VALU_FLOPS_PEAKS),
+)
 
 
 def with_peak_specs(
     metrics: dict[str, Any], gpu_specs: dict[str, Any] | None
 ) -> dict[str, Any]:
-    """Copy the spec's peak bandwidth and FP32 TFLOPS onto profiler metrics."""
+    """Copy the spec's peak bandwidth and VALU TFLOPS onto profiler metrics."""
     if not gpu_specs:
         return metrics
     stamped = dict(metrics)

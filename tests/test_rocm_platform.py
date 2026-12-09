@@ -417,11 +417,17 @@ def test_prompt_uses_cu_labels():
     text = _format_gpu_specs(mi300a)
     assert "CU Count" in text
     assert "SM Count" not in text
+    assert "Peak FP32 Performance: 61.3" in text
     assert "HBM3 unified" in text
+
+    h100 = get_gpu_specs("NVIDIA H100 SXM5 80GB")
+    assert h100 is not None
+    assert "packed" not in _format_gpu_specs(h100)
 
     mi350 = get_gpu_specs("AMD Instinct MI350X")
     assert mi350 is not None
     assert "Specs confidence" not in _format_gpu_specs(mi350)
+    assert "Peak FP32 Performance (packed): 144 TFLOPS" in _format_gpu_specs(mi350)
 
 
 def _render_optimization_prompt(gpu_specs: dict) -> str:
@@ -462,6 +468,11 @@ def test_optimization_prompt_uses_cu_labels_for_cdna():
     assert mi300 is not None
     text = _render_optimization_prompt(mi300)
     assert "CU Count: 304" in text
+    assert "Peak FP32: 81.7 TFLOPS" in text
+    assert "Peak FP32 (packed): 163.4 TFLOPS" in text
+    mi350 = get_gpu_specs("AMD Instinct MI350X")
+    assert mi350 is not None
+    assert "Peak FP32 (packed): 144.2 TFLOPS" in _render_optimization_prompt(mi350)
     assert "Max Threads per CU" in text
     assert "L1 Cache per CU" in text
     assert "SM Count" not in text
@@ -490,6 +501,48 @@ def test_optimization_prompt_uses_cu_labels_for_cdna():
     nvidia = _render_optimization_prompt(h100)
     assert "SM Count:" in nvidia
     assert "CU Count" not in nvidia
+    assert "packed" not in nvidia.split("## PROBLEM")[0]
+
+
+@pytest.mark.parametrize("peak", [0.0, None, "missing"])
+def test_optimization_prompt_omits_unknown_fp32_peak(peak):
+    mi300 = get_gpu_specs("AMD Instinct MI300X")
+    assert mi300 is not None
+    specs = {k: v for k, v in mi300.items() if k != "peak_fp32_tflops"}
+    if peak != "missing":
+        specs["peak_fp32_tflops"] = peak
+    text = _render_optimization_prompt(specs)
+    assert "Peak FP32" not in text
+    assert "Peak FP16" in text
+
+
+@pytest.mark.parametrize(
+    "name, vector, packed",
+    [
+        ("AMD Instinct MI210", "22.6", "45.3"),
+        ("AMD Instinct MI250X", "23.9", "47.9"),
+        ("AMD Instinct MI300X", "81.7", "163.4"),
+        ("AMD Instinct MI300A", "61.3", "122.6"),
+    ],
+)
+def test_optimization_prompt_gives_packed_fp32_peak(name, vector, packed):
+    specs = get_gpu_specs(name)
+    assert specs is not None
+    text = _render_optimization_prompt(specs)
+    assert f"- Peak FP32: {vector} TFLOPS" in text
+    assert f"- Peak FP32 (packed): {packed} TFLOPS" in text
+
+
+def test_judger_prompt_gives_packed_fp32_peak():
+    from kernel_perf_agent.kernel_opt.diagnose_prompt.judger_prompt import (
+        _format_gpu_specs,
+    )
+
+    specs = get_gpu_specs("AMD Instinct MI300X")
+    assert specs is not None
+    text = _format_gpu_specs(specs)
+    assert "- Peak FP32 Performance: 81.7" in text
+    assert "- Peak FP32 Performance (packed): 163 TFLOPS" in text
 
 
 def test_refinement_prompt_includes_rocm_kernel_guidance():
@@ -516,6 +569,10 @@ def test_refinement_prompt_includes_rocm_kernel_guidance():
 def test_yaml_platform_kwargs_select_rocprof_binary(tmp_path, monkeypatch):
     gpu_name = "AMD Instinct MI300X"
     rocprof_bin_path = "/path/to/rocprofv3"
+    monkeypatch.setattr(
+        "triton_kernel_agent.opt_manager._select_gpus",
+        lambda requested=None: ("rocm", [0]),
+    )
     monkeypatch.setattr(
         "triton_kernel_agent.opt_worker.get_model_provider",
         lambda *_args, **_kwargs: object(),
@@ -758,7 +815,7 @@ def _merged_metrics(tmp_path, counters: dict[str, float]) -> dict:
                 "SQ_INSTS_VALU_FMA_F32": 67108864,
             },
             64 * (10 + 20 + 2 * 67108864),
-            id="gfx90a",
+            id="gfx90a_gfx942",
         ),
     ],
 )
@@ -774,6 +831,47 @@ def test_missing_compute_counters_are_not_zero(tmp_path):
     )
     assert "valu_fp32_flops" not in metrics
     assert "mfma_util_pct" not in metrics
+
+
+@pytest.mark.parametrize(
+    "counters,key,flops",
+    [
+        pytest.param(
+            {"SQ_INSTS_VALU_FLOPS_FP16": 100},
+            "valu_fp16_flops",
+            64 * 100,
+            id="fp16-gfx950",
+        ),
+        pytest.param(
+            {"SQ_INSTS_VALU_FLOPS_FP64": 100},
+            "valu_fp64_flops",
+            64 * 100,
+            id="fp64-gfx950",
+        ),
+        pytest.param(
+            {
+                "SQ_INSTS_VALU_ADD_F16": 10,
+                "SQ_INSTS_VALU_MUL_F16": 20,
+                "SQ_INSTS_VALU_FMA_F16": 30,
+            },
+            "valu_fp16_flops",
+            64 * (10 + 20 + 2 * 30),
+            id="fp16-gfx90a_gfx942",
+        ),
+        pytest.param(
+            {
+                "SQ_INSTS_VALU_ADD_F64": 10,
+                "SQ_INSTS_VALU_MUL_F64": 20,
+                "SQ_INSTS_VALU_FMA_F64": 30,
+            },
+            "valu_fp64_flops",
+            64 * (10 + 20 + 2 * 30),
+            id="fp64-gfx90a_gfx942",
+        ),
+    ],
+)
+def test_fp16_and_fp64_counters_become_flops(tmp_path, counters, key, flops):
+    assert _merged_metrics(tmp_path, counters)[key] == flops
 
 
 def _run_pmc_passes_with_compute_script(
@@ -873,6 +971,66 @@ def test_compute_sol_needs_every_input(drop):
         "duration_ms": 1.0,
     }
     del metrics[drop]
+    result = ROCmRooflineAnalyzer().analyze(ncu_metrics=metrics)
+    assert result.compute_sol_measured is False
+    assert result.bottleneck == "unknown"
+
+
+def test_fp64_valu_is_scored_against_the_fp64_peak():
+    metrics = {
+        "duration_ms": 1.0,
+        "valu_fp64_flops": 7.2e9,
+        "mfma_util_pct": 0.0,
+        "peak_fp64_tflops": 14.4,
+        "peak_fp32_tflops": 144.2,
+    }
+    result = ROCmRooflineAnalyzer().analyze(ncu_metrics=metrics)
+    assert result.compute_sol_pct == pytest.approx(50.0)
+
+
+def test_fp16_valu_is_scored_against_the_fp16_peak():
+    metrics = {
+        "duration_ms": 1.0,
+        "valu_fp16_flops": 7.2e9,
+        "mfma_util_pct": 0.0,
+        "peak_fp16_vector_tflops": 14.4,
+        "peak_fp32_tflops": 144.2,
+    }
+    result = ROCmRooflineAnalyzer().analyze(ncu_metrics=metrics)
+    assert result.compute_sol_pct == pytest.approx(50.0)
+
+
+@pytest.mark.parametrize(
+    "gpu_name",
+    [
+        "AMD Instinct MI300X",
+        "AMD Instinct MI300A",
+        "AMD Instinct MI350X",
+        "AMD Instinct MI250X",
+        "AMD Instinct MI250",
+        "AMD Instinct MI210",
+    ],
+)
+def test_every_counter_capable_row_has_every_valu_peak(gpu_name):
+    specs = get_gpu_specs(gpu_name)
+    metrics = {
+        "duration_ms": 1.0,
+        "mfma_util_pct": 0.0,
+        "valu_fp16_flops": 1e9,
+        "valu_fp32_flops": 1e9,
+        "valu_fp64_flops": 1e9,
+    }
+    result = ROCmRooflineAnalyzer().analyze(ncu_metrics=with_peak_specs(metrics, specs))
+    assert result.compute_sol_measured is True
+
+
+def test_fp16_valu_without_a_fp16_peak_is_not_measured():
+    metrics = {
+        "duration_ms": 1.0,
+        "valu_fp16_flops": 7.2e9,
+        "mfma_util_pct": 5.0,
+        "peak_fp32_tflops": 14.4,
+    }
     result = ROCmRooflineAnalyzer().analyze(ncu_metrics=metrics)
     assert result.compute_sol_measured is False
     assert result.bottleneck == "unknown"
@@ -1346,7 +1504,27 @@ def test_find_amd_smi_beside_python_before_resolved_path(monkeypatch, tmp_path):
     assert _find_amd_smi() == str(sibling)
 
 
-def test_find_amd_smi_beside_resolved_python_beats_path(monkeypatch, tmp_path):
+def test_find_amd_smi_path_beats_resolved_python(monkeypatch, tmp_path):
+    from triton_kernel_agent.platform.rocm import _find_amd_smi
+
+    link_dir = tmp_path / "venv" / "bin"
+    real_dir = tmp_path / "real"
+    link_dir.mkdir(parents=True)
+    real_dir.mkdir()
+    real_python = real_dir / "python3"
+    real_python.write_text("")
+    python = link_dir / "python"
+    python.symlink_to(real_python)
+    (real_dir / "amd-smi").write_text("")
+    monkeypatch.setattr(
+        "triton_kernel_agent.platform.rocm.shutil.which",
+        lambda _name: "/usr/bin/amd-smi",
+    )
+    monkeypatch.setattr("triton_kernel_agent.platform.rocm.sys.executable", str(python))
+    assert _find_amd_smi() == "/usr/bin/amd-smi"
+
+
+def test_find_amd_smi_resolved_python_when_no_path(monkeypatch, tmp_path):
     from triton_kernel_agent.platform.rocm import _find_amd_smi
 
     link_dir = tmp_path / "venv" / "bin"
@@ -1360,8 +1538,7 @@ def test_find_amd_smi_beside_resolved_python_beats_path(monkeypatch, tmp_path):
     resolved = real_dir / "amd-smi"
     resolved.write_text("")
     monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm.shutil.which",
-        lambda _name: "/usr/bin/amd-smi",
+        "triton_kernel_agent.platform.rocm.shutil.which", lambda _name: None
     )
     monkeypatch.setattr("triton_kernel_agent.platform.rocm.sys.executable", str(python))
     assert _find_amd_smi() == str(resolved)
@@ -1410,6 +1587,106 @@ def test_find_amd_smi_uses_opt_rocm_bin(monkeypatch, tmp_path):
     assert _find_amd_smi() == str(bundled)
 
 
+def test_hip_visible_devices_is_ignored_with_a_warning_without_amd(monkeypatch, caplog):
+    import logging
+
+    from triton_kernel_agent.opt_manager import _detect_gpus
+
+    def query(argv):
+        if argv[0] == "nvidia-smi":
+            return "0\n1\n"
+        return None
+
+    monkeypatch.setattr("triton_kernel_agent.platform.rocm._find_amd_smi", lambda: None)
+    monkeypatch.setattr("triton_kernel_agent.opt_manager._query_smi", query)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    _hide_rocm_masks(monkeypatch)
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    with caplog.at_level(logging.WARNING, logger="triton_kernel_agent.opt_manager"):
+        assert _detect_gpus() == [0, 1]
+    assert "HIP_VISIBLE_DEVICES=1 is ignored" in caplog.text
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert _detect_gpus() == [0]
+
+
+def test_config_must_name_the_detected_vendor(monkeypatch, tmp_path):
+    from triton_kernel_agent.opt_manager import (
+        OptimizationManager,
+        _check_config_matches_vendor,
+    )
+
+    _check_config_matches_vendor("rocm", {"target_platform": "rocm"})
+    _check_config_matches_vendor("rocm", {})
+    _check_config_matches_vendor(
+        "nvidia", {"target_platform": "cuda", "gpu_name": "NVIDIA H100 NVL 94GB"}
+    )
+    with pytest.raises(RuntimeError, match="Detected rocm GPUs"):
+        _check_config_matches_vendor("rocm", {"target_platform": "cuda"})
+    with pytest.raises(RuntimeError, match="Detected rocm GPUs"):
+        _check_config_matches_vendor("rocm", {"gpu_name": "NVIDIA H100 NVL 94GB"})
+    with pytest.raises(RuntimeError, match="Detected nvidia GPUs"):
+        _check_config_matches_vendor("nvidia", {"gpu_name": "AMD Instinct MI300X"})
+
+    monkeypatch.setattr(
+        "triton_kernel_agent.opt_manager._select_gpus",
+        lambda requested=None: ("rocm", [0]),
+    )
+    greedy = Path(__file__).resolve().parents[1] / "examples/configs/greedy.yaml"
+    with pytest.raises(RuntimeError, match="Detected rocm GPUs"):
+        OptimizationManager(config=greedy, log_dir=tmp_path / "greedy-on-amd")
+    with pytest.raises(RuntimeError, match="Detected rocm GPUs"):
+        OptimizationManager(
+            config=greedy, gpu_ids=[0], log_dir=tmp_path / "greedy-explicit-ids"
+        )
+
+
+def test_explicit_gpu_ids_still_check_the_requested_platform(monkeypatch, tmp_path):
+    from triton_kernel_agent.opt_manager import OptimizationManager
+
+    def manager(platform, log_dir):
+        return OptimizationManager(
+            strategy="greedy",
+            num_workers=1,
+            platform=platform,
+            gpu_ids=[0],
+            log_dir=log_dir,
+        )
+
+    monkeypatch.setattr(
+        "triton_kernel_agent.opt_manager._select_gpus",
+        lambda requested=None: ("nvidia", [0, 1]),
+    )
+    with pytest.raises(
+        RuntimeError,
+        match="ROCm platform was requested but NVIDIA devices were selected",
+    ):
+        manager("rocm", tmp_path / "rocm-on-nvidia")
+
+    monkeypatch.setattr(
+        "triton_kernel_agent.opt_manager._select_gpus",
+        lambda requested=None: ("rocm", [0]),
+    )
+    with pytest.raises(
+        RuntimeError,
+        match="NVIDIA platform was requested but ROCm devices were selected",
+    ):
+        manager("nvidia", tmp_path / "nvidia-on-rocm")
+    assert manager("rocm", tmp_path / "rocm-on-rocm").gpu_ids == [0]
+
+    monkeypatch.setattr(
+        "triton_kernel_agent.opt_manager._select_gpus",
+        lambda requested=None: ("nvidia", []),
+    )
+    assert manager("rocm", tmp_path / "rocm-nothing-listed").gpu_ids == [0]
+
+    def no_detection(requested=None):
+        raise AssertionError("a dry run must not detect GPUs")
+
+    monkeypatch.setattr("triton_kernel_agent.opt_manager._select_gpus", no_detection)
+    assert manager("noop", tmp_path / "noop-explicit").gpu_ids == [0]
+
+
 def test_amd_strategy_config_omits_gpu_name():
     from omegaconf import OmegaConf
 
@@ -1443,7 +1720,30 @@ def test_rocprof_beside_symlink_beats_resolved_and_path(monkeypatch, tmp_path):
     assert _find_rocprof() == str(sibling)
 
 
-def test_rocprof_beside_resolved_python_beats_path(monkeypatch, tmp_path):
+def test_rocprof_path_beats_resolved_python(monkeypatch, tmp_path):
+    from kernel_perf_agent.kernel_opt.profiler.rocprof_profiler import _find_rocprof
+
+    link_dir = tmp_path / "venv" / "bin"
+    real_dir = tmp_path / "real"
+    link_dir.mkdir(parents=True)
+    real_dir.mkdir()
+    real_python = real_dir / "python3"
+    real_python.write_text("")
+    python = link_dir / "python"
+    python.symlink_to(real_python)
+    (real_dir / "rocprofv3").write_text("")
+    monkeypatch.setattr(
+        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.shutil.which",
+        lambda _name: "/usr/bin/rocprofv3",
+    )
+    monkeypatch.setattr(
+        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.sys.executable",
+        str(python),
+    )
+    assert _find_rocprof() == "/usr/bin/rocprofv3"
+
+
+def test_rocprof_resolved_python_when_no_path(monkeypatch, tmp_path):
     from kernel_perf_agent.kernel_opt.profiler.rocprof_profiler import _find_rocprof
 
     link_dir = tmp_path / "venv" / "bin"
@@ -1458,7 +1758,7 @@ def test_rocprof_beside_resolved_python_beats_path(monkeypatch, tmp_path):
     resolved.write_text("")
     monkeypatch.setattr(
         "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.shutil.which",
-        lambda _name: "/usr/bin/rocprofv3",
+        lambda _name: None,
     )
     monkeypatch.setattr(
         "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.sys.executable",
@@ -1620,9 +1920,10 @@ def test_mixed_node_uses_nvidia_unless_hip_visible_devices(monkeypatch):
     assert _detect_gpus() == [4]
     assert "amd-smi" in launched
 
-    # 9 is not a listed HIP id. amd-smi must run to see that.
+    # 9 is not a listed HIP id. amd-smi must run to see that, and the run
+    # stays on ROCm with nothing visible instead of using NVIDIA.
     use(hip="9")
-    assert _detect_gpus() == [0, 1]
+    assert _detect_gpus() == []
     assert launched == ["nvidia-smi", "amd-smi"]
 
     # An empty HIP variable disables AMD.
@@ -1737,7 +2038,7 @@ def test_cuda_visible_devices_is_the_list_when_no_smi(monkeypatch):
     assert launched == []
 
 
-def test_amd_list_wins_when_nvidia_smi_is_missing(monkeypatch):
+def test_cuda_visible_devices_is_a_hip_mask_when_nvidia_smi_is_missing(monkeypatch):
     from triton_kernel_agent.opt_manager import _detect_gpus
 
     binary = "amd-smi"
@@ -1753,7 +2054,9 @@ def test_amd_list_wins_when_nvidia_smi_is_missing(monkeypatch):
         "triton_kernel_agent.platform.rocm._find_amd_smi", lambda: binary
     )
     monkeypatch.setattr("triton_kernel_agent.opt_manager._query_smi", query)
-    assert _detect_gpus() == [2, 3, 0, 1]
+    assert _detect_gpus() == [0, 1]
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert _detect_gpus() == []
 
 
 def _amd_enum(*hip_ids: int) -> str:
@@ -2066,8 +2369,33 @@ def test_manager_runs_the_vendor_the_visibility_rules_choose(monkeypatch, tmp_pa
     assert rocm_manager.gpu_ids == [4]
     assert rocm_manager.worker_kwargs["target_platform"] == "rocm"
 
-    # No ROCm mask. A requested ROCm platform uses the amd-smi HIP ids.
+    # No ROCm mask on a node where nvidia-smi lists GPUs: a requested ROCm
+    # platform still reads the amd-smi HIP ids.
     monkeypatch.delenv("HIP_VISIBLE_DEVICES")
+    requested_open = OptimizationManager(
+        strategy="greedy",
+        num_workers=1,
+        platform="rocm",
+        target_platform="rocm",
+        log_dir=tmp_path / "rocm-no-mask",
+    )
+    assert isinstance(requested_open.worker_runner, ROCmWorkerRunner)
+    assert requested_open.gpu_ids == [4]
+
+    # Explicit ids are the caller's choice. Detection still checks the config
+    # vendor, and a requested ROCm platform is not rejected for NVIDIA.
+    explicit = OptimizationManager(
+        strategy="greedy",
+        num_workers=1,
+        platform="rocm",
+        gpu_ids=[1],
+        target_platform="rocm",
+        log_dir=tmp_path / "rocm-explicit",
+    )
+    assert explicit.gpu_ids == [1]
+
+    # A ROCm mask selects the amd-smi HIP ids for a requested ROCm platform.
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "4")
     requested_open = OptimizationManager(
         strategy="greedy",
         num_workers=1,
@@ -2078,17 +2406,15 @@ def test_manager_runs_the_vendor_the_visibility_rules_choose(monkeypatch, tmp_pa
     assert isinstance(requested_open.worker_runner, ROCmWorkerRunner)
     assert requested_open.gpu_ids == [4]
 
-    # The caller already chose the worker target. Detection must not replace it.
-    kept_target = OptimizationManager(
-        strategy="greedy",
-        num_workers=1,
-        platform="rocm",
-        target_platform="cuda",
-        log_dir=tmp_path / "rocm-keep-target",
-    )
-    assert isinstance(kept_target.worker_runner, ROCmWorkerRunner)
-    assert kept_target.gpu_ids == [4]
-    assert kept_target.worker_kwargs["target_platform"] == "cuda"
+    # A caller target that names another vendor stops the run before profiling.
+    with pytest.raises(RuntimeError, match="Detected rocm GPUs"):
+        OptimizationManager(
+            strategy="greedy",
+            num_workers=1,
+            platform="rocm",
+            target_platform="cuda",
+            log_dir=tmp_path / "rocm-keep-target",
+        )
 
     # 9 matches nothing. The request stays on ROCm and does not use NVIDIA.
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "9")
@@ -2100,8 +2426,17 @@ def test_manager_runs_the_vendor_the_visibility_rules_choose(monkeypatch, tmp_pa
             log_dir=tmp_path / "rocm-miss",
         )
 
+    # Without a platform, a ROCm mask that matches nothing does not switch
+    # to the NVIDIA GPUs that nvidia-smi lists.
+    with pytest.raises(RuntimeError, match="no GPU visible"):
+        OptimizationManager(
+            strategy="greedy",
+            num_workers=1,
+            log_dir=tmp_path / "auto-miss",
+        )
 
-def test_cuda_visible_devices_without_nvidia_smi_keeps_amd(monkeypatch, tmp_path):
+
+def test_cuda_visible_devices_masks_amd_without_nvidia_smi(monkeypatch, tmp_path):
     from triton_kernel_agent.opt_manager import OptimizationManager
     from triton_kernel_agent.platform.rocm import ROCmWorkerRunner
 
@@ -2116,7 +2451,7 @@ def test_cuda_visible_devices_without_nvidia_smi_keeps_amd(monkeypatch, tmp_path
         "triton_kernel_agent.platform.rocm._find_amd_smi", lambda: "amd-smi"
     )
     monkeypatch.setattr("triton_kernel_agent.opt_manager._query_smi", query)
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
     _hide_rocm_masks(monkeypatch)
 
     manager = OptimizationManager(
@@ -2126,13 +2461,23 @@ def test_cuda_visible_devices_without_nvidia_smi_keeps_amd(monkeypatch, tmp_path
         log_dir=tmp_path / "amd-only",
     )
     assert isinstance(manager.worker_runner, ROCmWorkerRunner)
-    assert manager.gpu_ids == [1, 3]
+    assert manager.gpu_ids == [3]
     assert manager.worker_kwargs["target_platform"] == "rocm"
     # Construction leaves the caller's mask alone.
-    assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "3"
     with manager._without_caller_cuda_mask():
         assert "CUDA_VISIBLE_DEVICES" not in os.environ
-    assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "3"
+
+    # HIP id 0 is not listed, so the mask selects nothing and AMD stops.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    with pytest.raises(RuntimeError, match="no devices are visible"):
+        OptimizationManager(
+            strategy="greedy",
+            num_workers=1,
+            platform="rocm",
+            log_dir=tmp_path / "amd-miss",
+        )
 
 
 def test_explicit_nvidia_without_listed_gpus_does_not_invent_one(monkeypatch, tmp_path):
@@ -2487,3 +2832,29 @@ def test_get_response_forwards_temperature_once():
     assert captured["extra_body"] == {"temperature": 0.8}
     assert "temperature" not in captured
     assert "output_config" not in captured
+
+
+def test_requested_rocm_on_nvidia_only_host_selects_nvidia(monkeypatch, tmp_path):
+    from triton_kernel_agent.opt_manager import OptimizationManager
+
+    monkeypatch.setattr(
+        "triton_kernel_agent.platform.rocm._find_amd_smi", lambda: "amd-smi"
+    )
+    monkeypatch.setattr(
+        "triton_kernel_agent.opt_manager._query_smi",
+        lambda argv: "0\n1\n" if argv[0] == "nvidia-smi" else None,
+    )
+    monkeypatch.setattr("triton_kernel_agent.opt_manager._amd_smi_hip_ids", list)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "9")
+    with pytest.raises(
+        RuntimeError,
+        match="ROCm platform was requested but NVIDIA devices were selected",
+    ):
+        OptimizationManager(
+            strategy="greedy",
+            num_workers=1,
+            platform="rocm",
+            log_dir=tmp_path / "rocm-on-nvidia-only",
+        )

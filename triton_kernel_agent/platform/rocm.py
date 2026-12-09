@@ -157,17 +157,20 @@ def _find_amd_smi() -> str | None:
     """Find ``amd-smi`` beside this Python, then on PATH, then ``/opt/rocm``.
 
     Same order as ``rocprofv3``. ROCm 10 and later install both beside the
-    Python interpreter. One earlier on PATH can be a different ROCm.
+    Python interpreter. A venv python is often a symlink, so the symlink's
+    directory is checked first. The resolved interpreter is checked after
+    PATH: on a system Python it can point at another ROCm's tools.
     ``/opt/rocm/bin/amd-smi`` is the layout from older ROCm.
     """
-    # A venv python is often a symlink. Look beside the symlink first.
-    for executable in (Path(sys.executable), Path(sys.executable).resolve()):
-        sibling = executable.with_name("amd-smi")
-        if sibling.is_file():
-            return str(sibling)
+    sibling = Path(sys.executable).with_name("amd-smi")
+    if sibling.is_file():
+        return str(sibling)
     found = shutil.which("amd-smi")
     if found:
         return found
+    resolved = Path(sys.executable).resolve().with_name("amd-smi")
+    if resolved.is_file():
+        return str(resolved)
     bundled = Path("/opt/rocm/bin/amd-smi")
     if bundled.is_file():
         return str(bundled)
@@ -210,17 +213,23 @@ def _visibility_indexes(name: str) -> list[int] | None:
     return indexes
 
 
-def visible_hip_ids(hip_ids: list[int]) -> list[int]:
+def visible_hip_ids(
+    hip_ids: list[int], cuda_mask: list[int] | None = None
+) -> list[int]:
     """HIP ids that remain after the ROCm visibility masks.
 
     Index ``i`` is the device whose ``HIP_ID`` is ``i``. ``ROCR_VISIBLE_DEVICES``
     selects from that full list, in the order written. ``HIP_VISIBLE_DEVICES``
     then indexes the ROCR result. With ``ROCR_VISIBLE_DEVICES`` unset, it
     indexes the full list. With neither variable set, ``hip_ids`` is returned
-    in the order ``amd-smi`` printed them.
+    in the order ``amd-smi`` printed them. ``cuda_mask`` replaces both
+    variables with a list that indexes the full list, for a host where
+    ``CUDA_VISIBLE_DEVICES`` is the only mask.
     """
     rocr = _visibility_indexes("ROCR_VISIBLE_DEVICES")
     hip = _visibility_indexes("HIP_VISIBLE_DEVICES")
+    if cuda_mask is not None:
+        rocr, hip = None, cuda_mask
     if rocr is None and hip is None:
         return list(hip_ids)
 

@@ -17,14 +17,24 @@ limitations under the License.
 TASK: Optimize the following Triton kernel based on hardware profiling analysis to achieve better performance.
 
 {% if gpu_specs %}
+{% set is_amd = gpu_specs.architecture.startswith('CDNA') or ('cu_count' in gpu_specs) %}
 ## TARGET GPU
 - GPU: {{ gpu_specs.name }}
 - Architecture: {{ gpu_specs.architecture }}
 - Peak Memory Bandwidth: {{ gpu_specs.peak_memory_bw_gbps }} GB/s
+{% if gpu_specs.peak_fp32_tflops %}
+{% if gpu_specs.fp32_peak_packed %}
+- Peak FP32 (packed): {{ gpu_specs.peak_fp32_tflops }} TFLOPS (reached only with packed FP32 instructions; non-packed code tops out at half)
+{% else %}
 - Peak FP32: {{ gpu_specs.peak_fp32_tflops }} TFLOPS
+{% endif %}
+{% if gpu_specs.fp32_packed_tflops %}
+- Peak FP32 (packed): {{ gpu_specs.fp32_packed_tflops }} TFLOPS (reached only with packed FP32 instructions)
+{% endif %}
+{% endif %}
 - Peak FP16: {{ gpu_specs.peak_fp16_tflops }} TFLOPS
 - Peak BF16: {{ gpu_specs.peak_bf16_tflops }} TFLOPS
-{% if gpu_specs.architecture.startswith('CDNA') or ('cu_count' in gpu_specs) %}
+{% if is_amd %}
 - CU Count: {{ gpu_specs.sm_count }}
 - Max Threads per CU: {{ gpu_specs.max_threads_per_sm }}
 - L1 Cache per CU: {{ gpu_specs.l1_cache_kb }} KB

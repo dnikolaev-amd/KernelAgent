@@ -35,6 +35,7 @@ Example:
 
 import logging
 import multiprocessing as mp
+import os
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -58,6 +59,8 @@ from triton_kernel_agent.opt_worker_component.searching.strategy.strategy import
     SearchStrategy,
 )
 from utils.config_injectable import config_injectable
+
+logger = logging.getLogger(__name__)
 
 # Manager-level component keys resolved by the registry
 _MANAGER_LEVEL_KEYS = {"verifier", "benchmarker", "worker_runner"}
@@ -161,8 +164,6 @@ def _cuda_visible_ids() -> list[int] | None:
     ``None`` means the variable is unset or not an integer list. An empty
     value is an empty list and disables NVIDIA.
     """
-    import os
-
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
     if cvd is None:
         return None
@@ -213,64 +214,62 @@ def _select_gpus(requested: str | None = None) -> tuple[str, list[int]]:
 
     A run uses NVIDIA or AMD, not both. NVIDIA is the default when no
     platform was requested. AMD is used when no NVIDIA GPU is listed, or
-    when ``HIP_VISIBLE_DEVICES`` or ``ROCR_VISIBLE_DEVICES`` leaves an
-    amd-smi HIP id. A requested ROCm platform reads that HIP list even
-    when both masks are unset, and a mask only restricts the list. An
-    empty value or an index outside that list leaves the ROCm result
-    empty. An empty visibility variable disables that vendor and may be
-    combined with the other vendor. A non-empty ``CUDA_VISIBLE_DEVICES``
-    together with a non-empty ``HIP_VISIBLE_DEVICES`` or
-    ``ROCR_VISIBLE_DEVICES`` is an error. A non-empty integer
-    ``CUDA_VISIBLE_DEVICES`` is the NVIDIA list and does not require
-    ``nvidia-smi``. An ``amd-smi`` listing is still preferred when
-    ``nvidia-smi`` does not list a GPU. When both tools list a GPU, the
-    CUDA variable is the NVIDIA list. The caller runs that vendor's
-    platform components, so the worker matches the id list.
-    Nothing listed is an empty result, and the manager stops.
-    """
-    import os
+    when the ROCm masks leave an amd-smi HIP id. A requested ROCm platform
+    reads that HIP list even when both masks are unset, and a mask only
+    restricts the list. A ROCm mask that leaves none selects ROCm with an
+    empty list and does not use NVIDIA.
+    An empty visibility variable disables that vendor and may be combined
+    with the other vendor.
 
-    # Empty is not a device list. It disables that vendor.
+    A non-empty integer ``CUDA_VISIBLE_DEVICES`` is the NVIDIA list when
+    ``nvidia-smi`` lists GPUs. When ``nvidia-smi`` lists none and no ROCm
+    mask is set, it is a HIP mask over the amd-smi list. A ROCm mask with
+    no AMD GPU listed by amd-smi is ignored with a warning. A non-empty
+    ``CUDA_VISIBLE_DEVICES`` with a non-empty ROCm mask is an error only
+    when amd-smi lists an AMD GPU. Nothing listed is an empty result, and
+    the manager stops.
+    """
     cuda_names = bool(os.environ.get("CUDA_VISIBLE_DEVICES"))
     rocm_names = bool(os.environ.get("HIP_VISIBLE_DEVICES")) or bool(
         os.environ.get("ROCR_VISIBLE_DEVICES")
     )
-    if cuda_names and rocm_names:
+
+    nvidia_ids, nvidia_listed = _nvidia_gpu_ids()
+    # nvidia-smi itself listed GPUs. Do not ask amd-smi, unless the caller
+    # asked for ROCm: that request reads the HIP list even with no mask.
+    if requested != "rocm" and nvidia_listed and not rocm_names:
+        return "nvidia", nvidia_ids
+    hip_ids = _amd_smi_hip_ids() or []
+    if rocm_names and not hip_ids:
+        for name in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+            value = os.environ.get(name)
+            if value:
+                logger.warning(
+                    "%s=%s is ignored: amd-smi lists no AMD GPU", name, value
+                )
+        rocm_names = False
+    elif rocm_names and cuda_names:
         raise RuntimeError(
             "CUDA_VISIBLE_DEVICES conflicts with HIP_VISIBLE_DEVICES"
             " or ROCR_VISIBLE_DEVICES"
         )
 
-    nvidia_ids, nvidia_listed = _nvidia_gpu_ids()
-    # nvidia-smi itself listed GPUs. Do not ask amd-smi.
-    if requested != "rocm" and nvidia_listed and not rocm_names:
-        return "nvidia", nvidia_ids
-    hip_ids = _amd_smi_hip_ids()
     if hip_ids:
         from triton_kernel_agent.platform.rocm import visible_hip_ids
 
-        ids = visible_hip_ids(hip_ids)
-        if ids:
-            # CUDA_VISIBLE_DEVICES already named indexes, and amd-smi
-            # listed GPUs. Prefer NVIDIA when nvidia-smi also lists a
-            # GPU. A missing or failed nvidia-smi keeps the HIP ids.
-            # This query does not run when amd-smi listed nothing, so a
-            # hung nvidia-smi cannot stall that path.
-            if (
-                nvidia_ids
-                and not nvidia_listed
-                and requested != "rocm"
-                and not rocm_names
-                and _nvidia_smi_ids()
-            ):
+        cuda_ids = None if rocm_names else _cuda_visible_ids()
+        # nvidia-smi listed GPUs, so CUDA_VISIBLE_DEVICES is the NVIDIA list.
+        # This query runs only when amd-smi listed an AMD GPU.
+        if cuda_ids is not None and _nvidia_smi_ids():
+            if nvidia_ids:
                 return "nvidia", nvidia_ids
+            cuda_ids = None
+        ids = visible_hip_ids(hip_ids, cuda_mask=cuda_ids)
+        # A ROCm mask that selects nothing is the user's choice of ROCm. Do
+        # not fall back to NVIDIA.
+        if ids or cuda_ids is not None or rocm_names:
             return "rocm", ids
-        # The ROCm mask did not match an amd-smi device. A requested ROCm
-        # platform stays on that empty list.
-        if requested != "rocm" and nvidia_ids:
-            return "nvidia", nvidia_ids
-        return "rocm", []
-    if requested != "rocm" and nvidia_ids:
+    if nvidia_ids:
         return "nvidia", nvidia_ids
     if rocm_names or requested == "rocm":
         return "rocm", []
@@ -283,6 +282,34 @@ def _requested_platform_error(requested: str, vendor: str, ids: list[int]) -> st
         return f"{requested} platform was requested but no devices are visible"
     selected = "NVIDIA" if vendor == "nvidia" else "ROCm"
     return f"{requested} platform was requested but {selected} devices were selected"
+
+
+def _check_requested_platform(
+    platform: dict[str, str] | str | None, vendor: str, detected: list[int]
+) -> None:
+    """Stop when an explicit NVIDIA or ROCm platform did not get that vendor."""
+    if _uses_rocm_gpu_list(platform) and (vendor != "rocm" or not detected):
+        raise RuntimeError(_requested_platform_error("ROCm", vendor, detected))
+    if _uses_nvidia_gpu_list(platform) and (vendor != "nvidia" or not detected):
+        raise RuntimeError(_requested_platform_error("NVIDIA", vendor, detected))
+
+
+_TARGET_FOR_VENDOR = {"rocm": "rocm", "nvidia": "cuda"}
+
+
+def _check_config_matches_vendor(vendor: str, worker_kwargs: dict[str, Any]) -> None:
+    """Stop when the config names a different vendor than the detected GPUs."""
+    target = worker_kwargs.get("target_platform")
+    gpu_name = str(worker_kwargs.get("gpu_name") or "")
+    wrong_name = (vendor == "rocm" and gpu_name.startswith("NVIDIA")) or (
+        vendor == "nvidia" and gpu_name.startswith("AMD")
+    )
+    if (target and target != _TARGET_FOR_VENDOR[vendor]) or wrong_name:
+        raise RuntimeError(
+            f"Detected {vendor} GPUs, but the config sets target_platform="
+            f"{target!r} and gpu_name={gpu_name!r}. Use a config for {vendor} "
+            "(for AMD: --strategy amd)."
+        )
 
 
 def _detect_gpus() -> list[int]:
@@ -337,7 +364,9 @@ class OptimizationManager:
                 - a string like ``"nvidia"`` — shorthand for all components
                 - a dict like ``{"verifier": "nvidia", ...}`` — per-component
               When ``gpu_ids`` is omitted, the visibility rules choose the
-              vendor and every component uses that vendor. A requested ROCm
+              vendor and every component uses that vendor. With ``gpu_ids``
+              the vendor is still detected, and a config that names another
+              vendor raises when GPUs are listed. A requested ROCm
               platform is not replaced with NVIDIA, and a requested NVIDIA
               platform is not replaced with ROCm; either mismatch raises.
             **worker_kwargs: Additional kwargs passed to OptimizationWorker
@@ -401,8 +430,16 @@ class OptimizationManager:
         # parallel; workers on the same GPU serialize.  This is the
         # "collapsed" multi-GPU design: a single shared object per GPU
         # acts as both ``benchmark_lock`` and ``profiling_semaphore``.
+        requested = "rocm" if _uses_rocm_gpu_list(platform) else None
         if gpu_ids:
+            # The caller chose the ids. Detection only checks the request and
+            # the config vendor. Without listed GPUs there is nothing to check.
             self.gpu_ids = list(gpu_ids)
+            if platform != "noop":
+                vendor, detected = _select_gpus(requested)
+                if detected:
+                    _check_requested_platform(platform, vendor, detected)
+                    _check_config_matches_vendor(vendor, self.worker_kwargs)
         elif platform == "noop":
             # A dry run does not need a listed GPU. gpu 0 only names the lock.
             self.gpu_ids = [0]
@@ -411,14 +448,10 @@ class OptimizationManager:
             # platform reads the HIP ids, and the mask restricts that list.
             # An explicit platform or component dict is kept. The detected
             # vendor replaces the platform only when the caller omitted it.
-            requested = "rocm" if _uses_rocm_gpu_list(platform) else None
             vendor, detected = _select_gpus(requested)
-            if _uses_rocm_gpu_list(platform) and (vendor != "rocm" or not detected):
-                raise RuntimeError(_requested_platform_error("ROCm", vendor, detected))
-            if _uses_nvidia_gpu_list(platform) and (vendor != "nvidia" or not detected):
-                raise RuntimeError(
-                    _requested_platform_error("NVIDIA", vendor, detected)
-                )
+            _check_requested_platform(platform, vendor, detected)
+            if detected:
+                _check_config_matches_vendor(vendor, self.worker_kwargs)
             self.gpu_ids = detected
             if platform is None and detected:
                 platform = vendor

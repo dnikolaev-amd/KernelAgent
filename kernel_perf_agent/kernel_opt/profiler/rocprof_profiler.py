@@ -87,8 +87,16 @@ _PMC_V3_PASSES: list[list[str] | tuple[list[str], ...]] = [
 ]
 
 # Compute SOL inputs. A failed group leaves Compute SOL unmeasured and does
-# not fail the profile. gfx950 reports SQ_INSTS_VALU_FLOPS_FP32. gfx90a
-# silently drops that name and reports the ADD/MUL/FMA instruction counts.
+# not fail the profile. rocprofv3 logs a counter name the agent lacks as
+# missing and still collects the rest of the group, so one list serves every
+# arch:
+#   gfx950:         SQ_INSTS_VALU_FLOPS_{FP16,FP32,FP64} give exact FLOPs.
+#   gfx90a, gfx942: only the ADD/MUL/FMA instruction counts exist. A packed
+#                   FMA counts once, so its FLOPs are half the true count.
+#                   Dividing by the non-packed peak still gives the true
+#                   fraction of the packed peak for packed code.
+#   gfx908:         none of these counters, so Compute SOL is never measured.
+# BF16 VALU work runs as FP32 instructions and is counted with FP32.
 _PMC_OPTIONAL_PASSES: list[list[str]] = [
     [
         "SQ_INSTS_VALU_FLOPS_FP32",
@@ -96,7 +104,19 @@ _PMC_OPTIONAL_PASSES: list[list[str]] = [
         "SQ_INSTS_VALU_MUL_F32",
         "SQ_INSTS_VALU_FMA_F32",
         "MfmaUtil",
-    ]
+    ],
+    [
+        "SQ_INSTS_VALU_FLOPS_FP16",
+        "SQ_INSTS_VALU_ADD_F16",
+        "SQ_INSTS_VALU_MUL_F16",
+        "SQ_INSTS_VALU_FMA_F16",
+    ],
+    [
+        "SQ_INSTS_VALU_FLOPS_FP64",
+        "SQ_INSTS_VALU_ADD_F64",
+        "SQ_INSTS_VALU_MUL_F64",
+        "SQ_INSTS_VALU_FMA_F64",
+    ],
 ]
 
 _WAVE_LANES = 64
@@ -117,7 +137,9 @@ ROCM_METRIC_KEYS = [
     "tcc_ea_wrreq",
     "fetch_size_kb",
     "write_size_kb",
+    "valu_fp16_flops",  # FP16 VALU FLOPs of the profiled dispatch
     "valu_fp32_flops",  # FP32 VALU FLOPs of the profiled dispatch
+    "valu_fp64_flops",  # FP64 VALU FLOPs of the profiled dispatch
     "mfma_util_pct",  # MFMA pipe busy cycles as percent of peak
     # Derived
     "valu_utilization_pct",  # VALU share of counted shader instructions
@@ -139,17 +161,20 @@ def _find_rocprof() -> str:
     """Find ``rocprofv3`` beside this Python, then on PATH, then ``/opt/rocm``.
 
     ROCm 10 and later install ``rocprofv3`` beside the Python interpreter.
-    That copy matches this PyTorch. One earlier on PATH can load a different
-    profiler SDK. ``/opt/rocm/bin/rocprofv3`` is the layout from older ROCm.
+    That copy matches this PyTorch. A venv python is often a symlink, so the
+    symlink's directory is checked first. The resolved interpreter is checked
+    after PATH: on a system Python it can point at another ROCm's tools.
+    ``/opt/rocm/bin/rocprofv3`` is the layout from older ROCm.
     """
-    # A venv python is often a symlink. Look beside the symlink first.
-    for executable in (Path(sys.executable), Path(sys.executable).resolve()):
-        sibling = executable.with_name("rocprofv3")
-        if sibling.is_file():
-            return str(sibling)
+    sibling = Path(sys.executable).with_name("rocprofv3")
+    if sibling.is_file():
+        return str(sibling)
     found = shutil.which("rocprofv3")
     if found:
         return found
+    resolved = Path(sys.executable).resolve().with_name("rocprofv3")
+    if resolved.is_file():
+        return str(resolved)
     bundled = Path("/opt/rocm/bin/rocprofv3")
     if bundled.is_file():
         return str(bundled)
@@ -729,6 +754,22 @@ def _parse_pmc_csv(csv_path: Path, kernel_name: str) -> dict[str, Any]:
     return aggregated
 
 
+def _valu_flops(raw: dict[str, Any], dtype: str) -> float | None:
+    """FP VALU FLOPs of one dtype, or None when its counters are absent."""
+    flops = raw.get(f"sq_insts_valu_flops_{dtype}")
+    if flops is not None:
+        # gfx950 counts FLOPs in units of one wave's lanes, packed or not.
+        return flops * _WAVE_LANES
+    suffix = "f" + dtype[2:]
+    names = [f"sq_insts_valu_{op}_{suffix}" for op in ("add", "mul", "fma")]
+    if all(name in raw for name in names):
+        # gfx90a and gfx942 count wave instructions. A packed FMA counts once,
+        # so its FLOPs are half the true count. Against the non-packed peak in
+        # the specs row, that is the true fraction of the packed peak.
+        return _WAVE_LANES * (raw[names[0]] + raw[names[1]] + 2.0 * raw[names[2]])
+    return None
+
+
 def _merge_rocprof_outputs(
     stats_csv: Path,
     pmc_csv: Path,
@@ -786,23 +827,10 @@ def _merge_rocprof_outputs(
         if value is not None:
             metrics[key] = value
 
-    if "sq_insts_valu_flops_fp32" in raw:
-        # gfx950 counts FP32 FLOPs in units of one wave's lanes.
-        metrics["valu_fp32_flops"] = raw["sq_insts_valu_flops_fp32"] * _WAVE_LANES
-    elif all(
-        name in raw
-        for name in (
-            "sq_insts_valu_add_f32",
-            "sq_insts_valu_mul_f32",
-            "sq_insts_valu_fma_f32",
-        )
-    ):
-        # gfx90a counts wave instructions. An FMA is two FLOPs per lane.
-        metrics["valu_fp32_flops"] = _WAVE_LANES * (
-            raw["sq_insts_valu_add_f32"]
-            + raw["sq_insts_valu_mul_f32"]
-            + 2.0 * raw["sq_insts_valu_fma_f32"]
-        )
+    for dtype in ("fp16", "fp32", "fp64"):
+        flops = _valu_flops(raw, dtype)
+        if flops is not None:
+            metrics[f"valu_{dtype}_flops"] = flops
 
     # Derived: L2 cache hit rate
     if "tcc_hit" in metrics and "tcc_miss" in metrics:
