@@ -259,9 +259,10 @@ def _select_gpus(requested: str | None = None) -> tuple[str, list[int]]:
 
         cuda_ids = None if rocm_names else _cuda_visible_ids()
         # nvidia-smi listed GPUs, so CUDA_VISIBLE_DEVICES is the NVIDIA list.
-        # This query runs only when amd-smi listed an AMD GPU.
+        # A requested ROCm platform ignores it. This query runs only when
+        # amd-smi listed an AMD GPU.
         if cuda_ids is not None and _nvidia_smi_ids():
-            if nvidia_ids:
+            if requested != "rocm" and nvidia_ids:
                 return "nvidia", nvidia_ids
             cuda_ids = None
         ids = visible_hip_ids(hip_ids, cuda_mask=cuda_ids)

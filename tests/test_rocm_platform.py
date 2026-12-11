@@ -976,6 +976,26 @@ def test_compute_sol_needs_every_input(drop):
     assert result.bottleneck == "unknown"
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param({"mfma_util_pct": "n/a"}, id="mfma-text"),
+        pytest.param({"duration_ms": "n/a"}, id="duration-text"),
+        pytest.param({"duration_ms": 0.0}, id="duration-zero"),
+    ],
+)
+def test_unusable_counter_values_leave_compute_sol_unmeasured(bad):
+    metrics = {
+        "valu_fp32_flops": 7.2e9,
+        "mfma_util_pct": 5.0,
+        "peak_fp32_tflops": 14.4,
+        "duration_ms": 1.0,
+        **bad,
+    }
+    result = ROCmRooflineAnalyzer().analyze(ncu_metrics=metrics)
+    assert result.compute_sol_measured is False
+
+
 def test_fp64_valu_is_scored_against_the_fp64_peak():
     metrics = {
         "duration_ms": 1.0,
@@ -2381,6 +2401,19 @@ def test_manager_runs_the_vendor_the_visibility_rules_choose(monkeypatch, tmp_pa
     )
     assert isinstance(requested_open.worker_runner, ROCmWorkerRunner)
     assert requested_open.gpu_ids == [4]
+
+    # A CUDA mask on that node names NVIDIA devices. A requested ROCm platform
+    # ignores it and keeps the HIP ids.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    cuda_masked = OptimizationManager(
+        strategy="greedy",
+        num_workers=1,
+        platform="rocm",
+        target_platform="rocm",
+        log_dir=tmp_path / "rocm-cuda-mask",
+    )
+    assert cuda_masked.gpu_ids == [4]
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
 
     # Explicit ids are the caller's choice. Detection still checks the config
     # vendor, and a requested ROCm platform is not rejected for NVIDIA.

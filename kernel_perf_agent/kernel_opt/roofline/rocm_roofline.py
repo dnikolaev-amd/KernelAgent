@@ -323,19 +323,19 @@ def _compute_sol_from_counters(metrics: dict[str, Any]) -> float | None:
     if mfma_util is None or duration_ms is None or not counted:
         return None
     valu_sol = 0.0
-    for flops_key, peak_key in _VALU_FLOPS_PEAKS:
-        flops = metrics.get(flops_key)
-        if not flops:
-            continue
-        peak_tflops = metrics.get(peak_key)
-        if peak_tflops is None:
-            return None
-        try:
+    try:
+        for flops_key, peak_key in _VALU_FLOPS_PEAKS:
+            flops = metrics.get(flops_key)
+            if not flops:
+                continue
+            peak_tflops = metrics.get(peak_key)
+            if peak_tflops is None:
+                return None
             achieved_tflops = float(flops) / (float(duration_ms) / 1000.0) / 1e12
             valu_sol = max(valu_sol, 100.0 * achieved_tflops / float(peak_tflops))
-        except (TypeError, ValueError, ZeroDivisionError):
-            return None
-    return min(100.0, max(valu_sol, float(mfma_util)))
+        return min(100.0, max(valu_sol, float(mfma_util)))
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
 
 
 _PEAK_SPEC_KEYS = (
