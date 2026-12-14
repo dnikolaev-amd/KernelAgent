@@ -319,9 +319,14 @@ def test_strategy_all_skips_vendor_configs():
         ("0x74a0", "AMD Instinct MI300A"),
         ("0x74a1", "AMD Instinct MI300X"),
         ("0x74a9", "AMD Instinct MI300X"),
+        ("0x74a5", "AMD Instinct MI325X"),
+        ("0x74b5", "AMD Instinct MI300X"),
+        ("0x74b9", "AMD Instinct MI325X"),
         ("0x74bd", "AMD Instinct MI300X"),
         ("0x75a0", "AMD Instinct MI350X"),
-        ("0x75a3", "AMD Instinct MI350X"),
+        ("0x75a3", "AMD Instinct MI355X"),
+        ("0x75b0", "AMD Instinct MI350X"),
+        ("0x75b3", "AMD Instinct MI355X"),
     ],
 )
 def test_device_id_selects_an_existing_spec_row(monkeypatch, device_id, expected):
@@ -409,6 +414,84 @@ def test_unknown_device_id_asks_for_a_database_row(monkeypatch):
         rocm.detect_amd_gpu_name()
     assert "gpu_specs_database.py" in str(exc.value)
     assert "_CHIP_ID_TO_SKU" in str(exc.value)
+
+
+def _mock_visible_gpu(monkeypatch, device_id, cu_count):
+    from triton_kernel_agent.platform import rocm
+
+    monkeypatch.setattr(
+        rocm,
+        "_run_amd_smi",
+        lambda args: (
+            f"GPU: 0\n    ASIC:\n        DEVICE_ID: {device_id}\n"
+            f"        NUM_COMPUTE_UNITS: {cu_count}\n"
+        ),
+    )
+    monkeypatch.setattr(
+        rocm, "_visible_hip_listing", lambda: ("GPU: 0\n    HIP_ID: 0\n", 0)
+    )
+
+
+@pytest.mark.parametrize(
+    "device_id, name, cu_count, ratio",
+    [
+        ("0x75b0", "AMD Instinct MI350X", 128, 0.5),
+        ("0x75b3", "AMD Instinct MI355X", 128, 0.5),
+        ("0x75b0", "AMD Instinct MI350X", 32, 0.125),
+        ("0x74b5", "AMD Instinct MI300X", 152, 0.5),
+    ],
+)
+def test_vf_specs_are_scaled_to_the_visible_cus(
+    monkeypatch, caplog, device_id, name, cu_count, ratio
+):
+    from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
+
+    _mock_visible_gpu(monkeypatch, device_id, cu_count)
+    full = get_gpu_specs(name)
+    with caplog.at_level("WARNING"):
+        specs = ROCmAcceleratorSpecsProvider().get_specs()
+
+    assert specs["cu_count"] == specs["sm_count"] == cu_count
+    for key in ("peak_fp32_tflops", "peak_fp64_tflops", "peak_fp16_tflops"):
+        assert specs[key] == pytest.approx(full[key] * ratio, abs=0.1)
+    assert specs["peak_memory_bw_gbps"] == full["peak_memory_bw_gbps"]
+    assert f"{cu_count} compute units" in caplog.text
+    assert f"the spec row has {full['cu_count']}" in caplog.text
+
+
+def test_specs_are_unchanged_when_the_cu_count_matches(monkeypatch, caplog):
+    from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
+
+    _mock_visible_gpu(monkeypatch, "0x75a3", 256)
+    with caplog.at_level("WARNING"):
+        specs = ROCmAcceleratorSpecsProvider().get_specs()
+
+    assert specs == get_gpu_specs("AMD Instinct MI355X")
+    assert "compute units" not in caplog.text
+
+
+def test_explicit_gpu_name_is_not_scaled_by_another_device(monkeypatch, caplog):
+    from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
+
+    _mock_visible_gpu(monkeypatch, "0x75b3", 128)
+    with caplog.at_level("WARNING"):
+        specs = ROCmAcceleratorSpecsProvider().get_specs("AMD Instinct MI300X")
+
+    assert specs == get_gpu_specs("AMD Instinct MI300X")
+    assert "compute units" not in caplog.text
+
+
+def test_specs_are_unchanged_without_a_cu_count(monkeypatch):
+    from triton_kernel_agent.platform import rocm
+
+    monkeypatch.setattr(
+        rocm, "_run_amd_smi", lambda args: "GPU: 0\n    DEVICE_ID: 0x75b3\n"
+    )
+    monkeypatch.setattr(
+        rocm, "_visible_hip_listing", lambda: ("GPU: 0\n    HIP_ID: 0\n", 0)
+    )
+    specs = get_gpu_specs("AMD Instinct MI350X")
+    assert rocm.scale_specs_to_visible_cus(specs) == specs
 
 
 def test_prompt_uses_cu_labels():
@@ -2272,7 +2355,7 @@ def test_unknown_device_id_stops_baseline_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(
         rocm,
         "_run_amd_smi",
-        lambda args: "GPU: 0\n    DEVICE_ID: 0x74a5\n",
+        lambda args: "GPU: 0\n    DEVICE_ID: 0x74b6\n",
     )
     monkeypatch.setattr(
         rocm, "_visible_hip_listing", lambda: ("GPU: 0\n    HIP_ID: 0\n", 0)
@@ -2296,7 +2379,7 @@ def test_unknown_device_id_stops_baseline_cache(tmp_path, monkeypatch):
     parent = SimpleNamespace(
         program_id="parent", kernel_code="def kernel():\n    pass\n"
     )
-    with pytest.raises(ValueError, match="0x74a5"):
+    with pytest.raises(ValueError, match="0x74b6"):
         OptimizationManager._populate_baseline_cache_uncached(
             manager, [{"parent": parent}], tmp_path / "problem.py", 1
         )

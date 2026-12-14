@@ -212,6 +212,30 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "form_factor": "OAM",
         "tdp_w": 750,
     },
+    # AMD Instinct MI325X (CDNA3 / gfx942). Compute matches MI300X, memory is larger and faster.
+    "AMD Instinct MI325X": {
+        "name": "AMD Instinct MI325X",
+        "architecture": "CDNA3",
+        "gfx_target": "gfx942",
+        # Half the 163.4 FP32 vector headline, same as MI300X.
+        "peak_fp32_tflops": 81.7,
+        "peak_fp64_tflops": 81.7,  # vector FP64
+        "peak_fp16_vector_tflops": 81.7,  # non-packed; a packed FMA counts once
+        "peak_fp16_tflops": 1307.4,  # BF16/FP16 matrix (without sparsity)
+        "peak_bf16_tflops": 1307.4,
+        "peak_memory_bw_gbps": 6000,  # 6.0 TB/s HBM3E
+        "cu_count": 304,
+        "sm_count": 304,  # Alias for compatibility
+        "max_threads_per_cu": 2048,
+        "max_threads_per_sm": 2048,  # Alias for compatibility
+        "wavefront_size": 64,
+        "l1_cache_kb": 32,
+        "l2_cache_mb": 32,  # 4 MB per XCD
+        "memory_gb": 256,
+        "memory_type": "HBM3E",
+        "form_factor": "OAM",
+        "tdp_w": 1000,
+    },
     # AMD Instinct MI300A (CDNA3 / gfx942, APU variant)
     "AMD Instinct MI300A": {
         "name": "AMD Instinct MI300A",
@@ -262,6 +286,30 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "memory_type": "HBM3E",
         "form_factor": "OAM",
         "tdp_w": 1000,
+    },
+    # AMD Instinct MI355X (CDNA4 / gfx950). Same silicon as MI350X at a higher clock.
+    "AMD Instinct MI355X": {
+        "name": "AMD Instinct MI355X",
+        "architecture": "CDNA4",
+        "gfx_target": "gfx950",
+        # Published FP32 vector headline, same convention as MI350X.
+        "peak_fp32_tflops": 157.3,
+        "peak_fp64_tflops": 78.6,  # vector FP64
+        "peak_fp16_vector_tflops": 157.3,  # derived, not published
+        "peak_fp16_tflops": 2500.0,  # 2.5 PF matrix
+        "peak_bf16_tflops": 2500.0,
+        "peak_memory_bw_gbps": 8000,  # 8 TB/s HBM3E
+        "cu_count": 256,
+        "sm_count": 256,
+        "max_threads_per_cu": 2048,
+        "max_threads_per_sm": 2048,
+        "wavefront_size": 64,
+        "l1_cache_kb": 32,
+        "l2_cache_mb": 32,  # 4 MB per XCD
+        "memory_gb": 288,
+        "memory_type": "HBM3E",
+        "form_factor": "OAM",
+        "tdp_w": 1400,
     },
     # AMD Instinct MI250X, one GCD. rocminfo reports 110 CUs per device.
     "AMD Instinct MI250X": {

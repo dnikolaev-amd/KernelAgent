@@ -50,6 +50,8 @@ from triton_kernel_agent.platform.interfaces import (
 )
 from triton_kernel_agent.platform.worker_runner import ROCmWorkerRunner  # noqa: F401
 
+logger = logging.getLogger(__name__)
+
 # ---------------------------------------------------------------------------
 # GPU name detection helper
 # ---------------------------------------------------------------------------
@@ -70,12 +72,7 @@ def detect_amd_gpu_name() -> str | None:
         ``amd-smi`` is missing, fails, or prints no device id. Other
         exceptions propagate.
     """
-    try:
-        found = _visible_asic()
-    except RuntimeError as exc:
-        if str(exc) != "no GPU visible":
-            raise
-        return None
+    found = _visible_asic_or_none()
     if found is None:
         return None
     asic, listed, hip_id = found
@@ -95,6 +92,8 @@ def detect_amd_gpu_name() -> str | None:
 
 # libdrm data/amdgpu.ids, limited to products that have a spec row.
 # 0x740C is MI250 here. An MI250X board that reports 0x740C gets MI250 specs.
+# Virtual function ids map to their parent SKU. scale_specs_to_visible_cus
+# adjusts the row to the CU count the guest actually sees.
 _CHIP_ID_TO_SKU = {
     0x738C: "AMD Instinct MI100",
     0x7408: "AMD Instinct MI250X",
@@ -102,10 +101,15 @@ _CHIP_ID_TO_SKU = {
     0x740F: "AMD Instinct MI210",
     0x74A0: "AMD Instinct MI300A",
     0x74A1: "AMD Instinct MI300X",
+    0x74A5: "AMD Instinct MI325X",
     0x74A9: "AMD Instinct MI300X",
+    0x74B5: "AMD Instinct MI300X",
+    0x74B9: "AMD Instinct MI325X",
     0x74BD: "AMD Instinct MI300X",
     0x75A0: "AMD Instinct MI350X",
-    0x75A3: "AMD Instinct MI350X",
+    0x75A3: "AMD Instinct MI355X",
+    0x75B0: "AMD Instinct MI350X",
+    0x75B3: "AMD Instinct MI355X",
 }
 
 
@@ -132,8 +136,8 @@ def _parse_amd_smi_hip_index(text: str) -> dict[int, int]:
     return mapping
 
 
-def _parse_amd_smi_device_ids(text: str) -> dict[int, int]:
-    """Map an ``amd-smi`` GPU index to its ``DEVICE_ID``."""
+def _parse_amd_smi_asic_field(text: str, field: str, base: int) -> dict[int, int]:
+    """Map an ``amd-smi`` GPU index to an integer ASIC field."""
     index = None
     parsed: dict[int, int] = {}
     for line in text.splitlines():
@@ -141,16 +145,27 @@ def _parse_amd_smi_device_ids(text: str) -> dict[int, int]:
         if gpu:
             index = int(gpu.group(1))
             continue
-        device = re.search(r"DEVICE_ID:\s*(0x[0-9a-fA-F]+)", line)
-        if device and index is not None:
-            parsed[index] = int(device.group(1), 16)
+        value = re.search(rf"\b{field}:\s*(?:0x)?([0-9a-fA-F]+)\b", line)
+        if value and index is not None:
+            parsed[index] = int(value.group(1), base)
     return parsed
+
+
+def _parse_amd_smi_device_ids(text: str) -> dict[int, int]:
+    """Map an ``amd-smi`` GPU index to its ``DEVICE_ID``."""
+    return _parse_amd_smi_asic_field(text, "DEVICE_ID", 16)
 
 
 def _amd_smi_device_id(list_text: str, asic_text: str, hip_id: int) -> int | None:
     """``DEVICE_ID`` of the GPU torch exposes as ``hip_id``."""
     index = _parse_amd_smi_hip_index(list_text).get(hip_id, hip_id)
     return _parse_amd_smi_device_ids(asic_text).get(index)
+
+
+def _amd_smi_cu_count(list_text: str, asic_text: str, hip_id: int) -> int | None:
+    """``NUM_COMPUTE_UNITS`` of the GPU torch exposes as ``hip_id``."""
+    index = _parse_amd_smi_hip_index(list_text).get(hip_id, hip_id)
+    return _parse_amd_smi_asic_field(asic_text, "NUM_COMPUTE_UNITS", 10).get(index)
 
 
 def _find_amd_smi() -> str | None:
@@ -304,6 +319,68 @@ def _visible_asic() -> tuple[str, str, int] | None:
         return None
     listed, hip_id = _visible_hip_listing()
     return asic, listed, hip_id
+
+
+def _visible_asic_or_none() -> tuple[str, str, int] | None:
+    """:func:`_visible_asic`, with ``None`` when the mask selects no GPU."""
+    try:
+        return _visible_asic()
+    except RuntimeError as exc:
+        if str(exc) != "no GPU visible":
+            raise
+        return None
+
+
+# Compute peaks scale with the CU count at a fixed clock.
+_CU_SCALED_PEAK_KEYS = (
+    "peak_fp32_tflops",
+    "peak_fp64_tflops",
+    "peak_fp16_vector_tflops",
+    "peak_fp16_tflops",
+    "peak_bf16_tflops",
+    "fp32_packed_tflops",
+)
+
+
+def scale_specs_to_visible_cus(specs: dict[str, Any]) -> dict[str, Any]:
+    """Scale a spec row to the CU count the visible GPU reports.
+
+    A virtual function or a compute partition exposes fewer CUs than the
+    full device, so the row's compute peaks would overstate what the kernel
+    can reach. Memory bandwidth is not scaled: the share a partition gets
+    depends on its memory mode. Specs are returned unchanged when no GPU is
+    visible, when it is not the row's SKU, or when the counts agree.
+    """
+    expected = specs.get("cu_count")
+    found = _visible_asic_or_none()
+    if not expected or found is None:
+        return specs
+    asic, listed, hip_id = found
+    detected = _amd_smi_cu_count(listed, asic, hip_id)
+    chip = _amd_smi_device_id(listed, asic, hip_id)
+    if (
+        not detected
+        or detected == expected
+        or _CHIP_ID_TO_SKU.get(chip) != specs.get("name")
+    ):
+        return specs
+
+    ratio = detected / expected
+    scaled = dict(specs)
+    for key in _CU_SCALED_PEAK_KEYS:
+        if scaled.get(key) is not None:
+            scaled[key] = round(scaled[key] * ratio, 1)
+    scaled["cu_count"] = scaled["sm_count"] = detected
+    logger.warning(
+        "%s reports %d compute units, the spec row has %d (virtual function "
+        "or compute partition). Compute peaks are scaled by %.3f. Peak memory "
+        "bandwidth stays at the full-device value.",
+        specs["name"],
+        detected,
+        expected,
+        ratio,
+    )
+    return scaled
 
 
 # ---------------------------------------------------------------------------
@@ -472,7 +549,7 @@ class ROCmAcceleratorSpecsProvider(AcceleratorSpecsProvider):
                 "To add a row, edit "
                 "kernel_perf_agent/kernel_opt/diagnose_prompt/gpu_specs_database.py"
             )
-        return specs
+        return scale_specs_to_visible_cus(specs)
 
 
 class ROCmKernelProfilerWrapper(KernelProfilerBase):
@@ -634,6 +711,8 @@ class ROCmBottleneckAnalyzer(BottleneckAnalyzerBase):
 
             provider = get_model_provider(self._openai_model)
             gpu_specs = get_gpu_specs(gpu_name)
+            if gpu_specs is not None:
+                gpu_specs = scale_specs_to_visible_cus(gpu_specs)
 
             self._delegate = BottleneckAnalyzer(
                 provider=provider,
