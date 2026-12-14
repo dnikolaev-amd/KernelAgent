@@ -316,6 +316,7 @@ def test_strategy_all_skips_vendor_configs():
         ("0x7408", "AMD Instinct MI250X"),
         ("0x740c", "AMD Instinct MI250"),
         ("0x740f", "AMD Instinct MI210"),
+        ("0x7410", "AMD Instinct MI210"),
         ("0x74a0", "AMD Instinct MI300A"),
         ("0x74a1", "AMD Instinct MI300X"),
         ("0x74a9", "AMD Instinct MI300X"),
@@ -439,6 +440,55 @@ def test_shared_device_id_is_resolved_by_cu_count(monkeypatch, cu_count, expecte
     assert rocm.detect_amd_gpu_name() == expected
 
 
+@pytest.mark.parametrize("device_id", ["0x74a2", "0x74b6"])
+def test_shared_device_id_is_resolved_by_revision(monkeypatch, device_id):
+    from triton_kernel_agent.platform import rocm
+
+    _mock_visible_gpu(monkeypatch, device_id, 304, rev_id="0xa1")
+    assert rocm.detect_amd_gpu_name() == "AMD Instinct MI300X"
+
+
+@pytest.mark.parametrize("rev_id", ["0x00", None])
+@pytest.mark.parametrize("device_id", ["0x74a2", "0x74b6"])
+def test_shared_device_id_without_the_mi300x_revision_is_not_guessed(
+    monkeypatch, device_id, rev_id
+):
+    from triton_kernel_agent.platform import rocm
+
+    _mock_visible_gpu(monkeypatch, device_id, 80, rev_id=rev_id)
+    with pytest.raises(ValueError, match=device_id) as exc:
+        rocm.detect_amd_gpu_name()
+    assert "_CHIP_AND_REVISION_TO_SKU" in str(exc.value)
+    assert ("revision 0x00" in str(exc.value)) == (rev_id is not None)
+
+
+def test_revision_is_read_for_the_visible_gpu():
+    from triton_kernel_agent.platform import rocm
+
+    listed = "GPU: 0\n    HIP_ID: 1\nGPU: 1\n    HIP_ID: 0\n"
+    asic = (
+        "GPU: 0\n    ASIC:\n        DEVICE_ID: 0x74a1\n        REV_ID: 0x00\n"
+        "GPU: 1\n    ASIC:\n        DEVICE_ID: 0x74a2\n        REV_ID: 0xA1\n"
+    )
+    assert rocm._amd_smi_revision(listed, asic, 0) == 0xA1
+    assert rocm._amd_smi_revision(listed, asic, 1) == 0x00
+    no_revision = "GPU: 1\n    DEVICE_ID: 0x74a2\n"
+    assert rocm._amd_smi_revision(listed, no_revision, 0) is None
+
+
+def test_shared_id_vf_specs_follow_the_revision(monkeypatch):
+    from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
+
+    _mock_visible_gpu(monkeypatch, "0x74a2", 152, rev_id="0xa1")
+    full = get_gpu_specs("AMD Instinct MI300X")
+    specs = ROCmAcceleratorSpecsProvider().get_specs()
+
+    assert specs["cu_count"] == 152
+    assert specs["peak_fp32_tflops"] == pytest.approx(
+        full["peak_fp32_tflops"] * 0.5, abs=0.1
+    )
+
+
 @pytest.fixture(autouse=True)
 def _clear_visible_cus_cache():
     from triton_kernel_agent.platform import rocm
@@ -448,11 +498,14 @@ def _clear_visible_cus_cache():
     rocm._VISIBLE_GPU_CACHE.clear()
 
 
-def _mock_visible_gpu(monkeypatch, device_id, cu_count, vram_mb=None, bandwidth=None):
+def _mock_visible_gpu(
+    monkeypatch, device_id, cu_count, vram_mb=None, bandwidth=None, rev_id=None
+):
     from triton_kernel_agent.platform import rocm
 
+    rev_line = f"        REV_ID: {rev_id}\n" if rev_id else ""
     asic = (
-        f"GPU: 0\n    ASIC:\n        DEVICE_ID: {device_id}\n"
+        f"GPU: 0\n    ASIC:\n        DEVICE_ID: {device_id}\n{rev_line}"
         f"        NUM_COMPUTE_UNITS: {cu_count}\n"
     )
     vram = (

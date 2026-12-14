@@ -79,13 +79,18 @@ def detect_amd_gpu_name() -> str | None:
     chip = _amd_smi_device_id(listed, asic, hip_id)
     if chip is None:
         return None
-    sku = _sku_for_chip(chip, _amd_smi_cu_count(listed, asic, hip_id))
+    revision = _amd_smi_revision(listed, asic, hip_id)
+    sku = _sku_for_chip(chip, _amd_smi_cu_count(listed, asic, hip_id), revision)
     if sku is None:
+        shown = f"0x{chip:04x}"
+        if revision is not None:
+            shown += f" revision 0x{revision:02x}"
         raise ValueError(
-            f"Unknown AMD device id 0x{chip:04x}. Add a row to "
+            f"Unknown AMD device id {shown}. Add a row to "
             "kernel_perf_agent/kernel_opt/diagnose_prompt/gpu_specs_database.py "
             "and map the id to that row's name in _CHIP_ID_TO_SKU in "
-            "triton_kernel_agent/platform/rocm.py."
+            "triton_kernel_agent/platform/rocm.py, or in _CHIP_AND_REVISION_TO_SKU "
+            "when the id is shared between products."
         )
     return sku
 
@@ -100,6 +105,7 @@ _CHIP_ID_TO_SKU = {
     0x7408: "AMD Instinct MI250X",
     0x740C: "AMD Instinct MI250",
     0x740F: "AMD Instinct MI210",
+    0x7410: "AMD Instinct MI210",
     0x74A0: "AMD Instinct MI300A",
     0x74A1: "AMD Instinct MI300X",
     0x74A5: "AMD Instinct MI325X",
@@ -115,10 +121,23 @@ _CHIP_ID_TO_SKU = {
 
 _CHIP_AND_CUS_TO_SKU = {(0x740C, 110): "AMD Instinct MI250X"}
 
+# 0x74A2 and 0x74B6 are MI308X at revision 0x00 and MI300X at revision 0xA1.
+# MI308X has no spec row, so revision 0x00 is left unmapped on purpose.
+_CHIP_AND_REVISION_TO_SKU = {
+    (0x74A2, 0xA1): "AMD Instinct MI300X",
+    (0x74B6, 0xA1): "AMD Instinct MI300X",
+}
 
-def _sku_for_chip(chip: int, cu_count: int | None) -> str | None:
-    """Spec row name for a device id, refined by the CU count when ids are shared."""
-    return _CHIP_AND_CUS_TO_SKU.get((chip, cu_count)) or _CHIP_ID_TO_SKU.get(chip)
+
+def _sku_for_chip(
+    chip: int, cu_count: int | None, revision: int | None = None
+) -> str | None:
+    """Spec row name for a device id, refined by CU count or revision if shared."""
+    return (
+        _CHIP_AND_CUS_TO_SKU.get((chip, cu_count))
+        or _CHIP_AND_REVISION_TO_SKU.get((chip, revision))
+        or _CHIP_ID_TO_SKU.get(chip)
+    )
 
 
 def _parse_amd_smi_gpu_ids(text: str) -> list[int]:
@@ -174,6 +193,12 @@ def _amd_smi_cu_count(list_text: str, asic_text: str, hip_id: int) -> int | None
     """``NUM_COMPUTE_UNITS`` of the GPU torch exposes as ``hip_id``."""
     index = _parse_amd_smi_hip_index(list_text).get(hip_id, hip_id)
     return _parse_amd_smi_field(asic_text, "NUM_COMPUTE_UNITS", 10).get(index)
+
+
+def _amd_smi_revision(list_text: str, asic_text: str, hip_id: int) -> int | None:
+    """``REV_ID`` of the GPU torch exposes as ``hip_id``."""
+    index = _parse_amd_smi_hip_index(list_text).get(hip_id, hip_id)
+    return _parse_amd_smi_field(asic_text, "REV_ID", 16).get(index)
 
 
 def _find_amd_smi() -> str | None:
@@ -325,6 +350,7 @@ _ROCM_VISIBILITY_VARS = ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
 
 class _VisibleGpu(NamedTuple):
     chip: int | None = None
+    revision: int | None = None
     cus: int | None = None
     vram_mb: int | None = None
     bandwidth_gbps: int | None = None
@@ -353,6 +379,7 @@ def _visible_gpu() -> _VisibleGpu:
     vram = _run_amd_smi(["static", "--vram"]) or ""
     gpu = _VisibleGpu(
         chip=_amd_smi_device_id(listed, asic, hip_id),
+        revision=_amd_smi_revision(listed, asic, hip_id),
         cus=_amd_smi_cu_count(listed, asic, hip_id),
         vram_mb=_parse_amd_smi_field(vram, "SIZE", 10).get(index),
         bandwidth_gbps=_parse_amd_smi_field(vram, "MAX_BANDWIDTH", 10).get(index),
@@ -452,7 +479,9 @@ def fit_specs_to_visible_gpu(specs: dict[str, Any]) -> dict[str, Any]:
     row's SKU, or when it reports at least the row's CUs and memory.
     """
     gpu = _visible_gpu()
-    if gpu.chip is None or _sku_for_chip(gpu.chip, gpu.cus) != specs.get("name"):
+    if gpu.chip is None:
+        return specs
+    if _sku_for_chip(gpu.chip, gpu.cus, gpu.revision) != specs.get("name"):
         return specs
     return _fit_memory_to_gpu(_scale_compute_to_cus(specs, gpu.cus), gpu)
 
