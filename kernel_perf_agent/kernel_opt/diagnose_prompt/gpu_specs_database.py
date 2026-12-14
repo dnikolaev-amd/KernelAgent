@@ -192,10 +192,11 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "name": "AMD Instinct MI300X",
         "architecture": "CDNA3",
         "gfx_target": "gfx942",
-        "peak_fp32_tflops": 81.7,  # non-packed FP32
+        # Half the 163.4 FP32 vector headline. Measured non-packed FP32 reaches
+        # about 105 to 111 TFLOPS, so compute SOL can saturate on plain code.
+        "peak_fp32_tflops": 81.7,
         "peak_fp64_tflops": 81.7,  # vector FP64
         "peak_fp16_vector_tflops": 81.7,  # non-packed; a packed FMA counts once
-        "fp32_packed_tflops": 163.4,  # packed FP32 (2x vector)
         "peak_fp16_tflops": 1307.4,  # BF16/FP16 matrix (without sparsity)
         "peak_bf16_tflops": 1307.4,
         "peak_memory_bw_gbps": 5300,  # 5.3 TB/s HBM3
@@ -216,10 +217,11 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "name": "AMD Instinct MI300A",
         "architecture": "CDNA3",
         "gfx_target": "gfx942",
-        "peak_fp32_tflops": 61.3,  # non-packed FP32
+        # Half the 122.6 FP32 vector headline. Non-packed FP32 can saturate
+        # this as it does on MI300X.
+        "peak_fp32_tflops": 61.3,
         "peak_fp64_tflops": 61.3,  # vector FP64
         "peak_fp16_vector_tflops": 61.3,  # non-packed; a packed FMA counts once
-        "fp32_packed_tflops": 122.6,  # packed FP32 (2x vector)
         "peak_fp16_tflops": 980.6,
         "peak_bf16_tflops": 980.6,
         "peak_memory_bw_gbps": 5300,  # 5.3 TB/s HBM3, same peak as MI300X
@@ -236,15 +238,16 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "tdp_w": 550,
     },
     # AMD Instinct MI350X (CDNA4 / gfx950)
-    # CDNA 4 whitepaper: 256 CUs, FP32 144.2 packed, FP16/BF16 matrix 2.3 PF.
+    # CDNA 4 whitepaper: 256 CUs, FP32 vector 144.2, FP16/BF16 matrix 2.3 PF.
     "AMD Instinct MI350X": {
         "name": "AMD Instinct MI350X",
         "architecture": "CDNA4",
         "gfx_target": "gfx950",
-        "peak_fp32_tflops": 144.2,  # packed FP32; non-packed FP32 is 72.1
-        "fp32_peak_packed": True,  # the gfx950 FLOP counter is exact for packed code
+        # Published FP32 vector headline. Measured sustained FP32 is about 100
+        # to 115 TFLOPS for both packed and non-packed code.
+        "peak_fp32_tflops": 144.2,
         "peak_fp64_tflops": 72.1,  # vector FP64
-        "peak_fp16_vector_tflops": 144.2,  # packed; MI350X brochure
+        "peak_fp16_vector_tflops": 144.2,  # MI350X brochure
         "peak_fp16_tflops": 2300.0,  # 2.3 PF matrix
         "peak_bf16_tflops": 2300.0,
         "peak_memory_bw_gbps": 8000,  # 8 TB/s HBM3E

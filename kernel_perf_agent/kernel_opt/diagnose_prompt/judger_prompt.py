@@ -151,8 +151,6 @@ def _format_gpu_specs(gpu_specs: dict[str, Any]) -> str:
         if amd
         else {}
     )
-    if gpu_specs.get("fp32_peak_packed"):
-        label_overrides["Peak FP32 Performance"] = "Peak FP32 Performance (packed)"
     for label, key, unit in GPU_SPEC_FIELDS:
         value = gpu_specs.get(key)
         if value is not None:

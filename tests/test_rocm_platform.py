@@ -427,7 +427,8 @@ def test_prompt_uses_cu_labels():
     mi350 = get_gpu_specs("AMD Instinct MI350X")
     assert mi350 is not None
     assert "Specs confidence" not in _format_gpu_specs(mi350)
-    assert "Peak FP32 Performance (packed): 144 TFLOPS" in _format_gpu_specs(mi350)
+    assert "- Peak FP32 Performance: 144" in _format_gpu_specs(mi350)
+    assert "(packed)" not in _format_gpu_specs(mi350)
 
 
 def _render_optimization_prompt(gpu_specs: dict) -> str:
@@ -469,10 +470,12 @@ def test_optimization_prompt_uses_cu_labels_for_cdna():
     text = _render_optimization_prompt(mi300)
     assert "CU Count: 304" in text
     assert "Peak FP32: 81.7 TFLOPS" in text
-    assert "Peak FP32 (packed): 163.4 TFLOPS" in text
+    assert "(packed)" not in text
     mi350 = get_gpu_specs("AMD Instinct MI350X")
     assert mi350 is not None
-    assert "Peak FP32 (packed): 144.2 TFLOPS" in _render_optimization_prompt(mi350)
+    mi350_text = _render_optimization_prompt(mi350)
+    assert "Peak FP32: 144.2 TFLOPS" in mi350_text
+    assert "(packed)" not in mi350_text
     assert "Max Threads per CU" in text
     assert "L1 Cache per CU" in text
     assert "SM Count" not in text
@@ -521,11 +524,9 @@ def test_optimization_prompt_omits_unknown_fp32_peak(peak):
     [
         ("AMD Instinct MI210", "22.6", "45.3"),
         ("AMD Instinct MI250X", "23.9", "47.9"),
-        ("AMD Instinct MI300X", "81.7", "163.4"),
-        ("AMD Instinct MI300A", "61.3", "122.6"),
     ],
 )
-def test_optimization_prompt_gives_packed_fp32_peak(name, vector, packed):
+def test_optimization_prompt_gives_packed_fp32_peak_on_gfx90a(name, vector, packed):
     specs = get_gpu_specs(name)
     assert specs is not None
     text = _render_optimization_prompt(specs)
@@ -533,7 +534,28 @@ def test_optimization_prompt_gives_packed_fp32_peak(name, vector, packed):
     assert f"- Peak FP32 (packed): {packed} TFLOPS" in text
 
 
-def test_judger_prompt_gives_packed_fp32_peak():
+@pytest.mark.parametrize(
+    "name", ["AMD Instinct MI300X", "AMD Instinct MI300A", "AMD Instinct MI350X"]
+)
+def test_optimization_prompt_has_no_packed_fp32_peak_on_gfx942_gfx950(name):
+    specs = get_gpu_specs(name)
+    assert specs is not None
+    assert "(packed)" not in _render_optimization_prompt(specs)
+
+
+def test_judger_prompt_gives_packed_fp32_peak_on_gfx90a():
+    from kernel_perf_agent.kernel_opt.diagnose_prompt.judger_prompt import (
+        _format_gpu_specs,
+    )
+
+    specs = get_gpu_specs("AMD Instinct MI250X")
+    assert specs is not None
+    text = _format_gpu_specs(specs)
+    assert "- Peak FP32 Performance: 23.9" in text
+    assert "- Peak FP32 Performance (packed): 47.9 TFLOPS" in text
+
+
+def test_judger_prompt_has_no_packed_fp32_peak_on_mi300x():
     from kernel_perf_agent.kernel_opt.diagnose_prompt.judger_prompt import (
         _format_gpu_specs,
     )
@@ -542,7 +564,7 @@ def test_judger_prompt_gives_packed_fp32_peak():
     assert specs is not None
     text = _format_gpu_specs(specs)
     assert "- Peak FP32 Performance: 81.7" in text
-    assert "- Peak FP32 Performance (packed): 163 TFLOPS" in text
+    assert "(packed)" not in text
 
 
 def test_refinement_prompt_includes_rocm_kernel_guidance():
