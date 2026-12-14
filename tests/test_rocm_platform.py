@@ -443,21 +443,26 @@ def test_shared_device_id_is_resolved_by_cu_count(monkeypatch, cu_count, expecte
 def _clear_visible_cus_cache():
     from triton_kernel_agent.platform import rocm
 
-    rocm._VISIBLE_CHIP_AND_CUS_CACHE.clear()
+    rocm._VISIBLE_GPU_CACHE.clear()
     yield
-    rocm._VISIBLE_CHIP_AND_CUS_CACHE.clear()
+    rocm._VISIBLE_GPU_CACHE.clear()
 
 
-def _mock_visible_gpu(monkeypatch, device_id, cu_count):
+def _mock_visible_gpu(monkeypatch, device_id, cu_count, vram_mb=None, bandwidth=None):
     from triton_kernel_agent.platform import rocm
 
+    asic = (
+        f"GPU: 0\n    ASIC:\n        DEVICE_ID: {device_id}\n"
+        f"        NUM_COMPUTE_UNITS: {cu_count}\n"
+    )
+    vram = (
+        f"GPU: 0\n    VRAM:\n        SIZE: {vram_mb} MB\n"
+        f"        MAX_BANDWIDTH: {bandwidth} GB/s\n"
+        if vram_mb
+        else ""
+    )
     monkeypatch.setattr(
-        rocm,
-        "_run_amd_smi",
-        lambda args: (
-            f"GPU: 0\n    ASIC:\n        DEVICE_ID: {device_id}\n"
-            f"        NUM_COMPUTE_UNITS: {cu_count}\n"
-        ),
+        rocm, "_run_amd_smi", lambda args: vram if "--vram" in args else asic
     )
     monkeypatch.setattr(
         rocm, "_visible_hip_listing", lambda: ("GPU: 0\n    HIP_ID: 0\n", 0)
@@ -521,6 +526,70 @@ def test_specs_are_never_scaled_up(monkeypatch, caplog, device_id, cu_count, nam
     assert "compute units" not in caplog.text
 
 
+def test_partition_memory_with_full_reported_bandwidth_leaves_memory_sol_unmeasured(
+    monkeypatch, caplog
+):
+    from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import with_peak_specs
+    from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
+
+    _mock_visible_gpu(monkeypatch, "0x75b0", 128, vram_mb=147456, bandwidth=8000)
+    with caplog.at_level("WARNING"):
+        specs = ROCmAcceleratorSpecsProvider().get_specs()
+
+    assert specs["memory_gb"] == 144
+    assert specs["peak_memory_bw_gbps"] is None
+    assert "memory SOL is not measured" in caplog.text
+    assert "peak_memory_bw_gbps" not in with_peak_specs({}, specs)
+
+
+def test_partition_uses_the_lower_bandwidth_amd_smi_reports(monkeypatch, caplog):
+    from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
+
+    _mock_visible_gpu(monkeypatch, "0x75b0", 128, vram_mb=147456, bandwidth=4000)
+    with caplog.at_level("WARNING"):
+        specs = ROCmAcceleratorSpecsProvider().get_specs()
+
+    assert specs["memory_gb"] == 144
+    assert specs["peak_memory_bw_gbps"] == 4000
+    assert "4000 GB/s peak memory bandwidth" in caplog.text
+
+
+def test_full_device_memory_within_rounding_is_unchanged(monkeypatch, caplog):
+    from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
+
+    _mock_visible_gpu(monkeypatch, "0x74a1", 304, vram_mb=196592, bandwidth=5325)
+    with caplog.at_level("WARNING"):
+        specs = ROCmAcceleratorSpecsProvider().get_specs()
+
+    assert specs == get_gpu_specs("AMD Instinct MI300X")
+    assert caplog.text == ""
+
+
+def test_prompt_omits_bandwidth_when_it_is_unknown():
+    from types import SimpleNamespace
+
+    from jinja2 import Environment, FileSystemLoader
+
+    specs = {**get_gpu_specs("AMD Instinct MI350X"), "peak_memory_bw_gbps": None}
+    bottleneck = SimpleNamespace(
+        category="memory",
+        summary="s",
+        reasoning="r",
+        root_cause=SimpleNamespace(cause="c", evidence=[]),
+        recommended_fix=SimpleNamespace(fix="f", rationale=""),
+    )
+    env = Environment(loader=FileSystemLoader("triton_kernel_agent/templates"))
+    prompt = env.get_template("kernel_optimization.j2").render(
+        gpu_specs=specs,
+        pytorch_baseline_ms=1.0,
+        kernel_code="pass",
+        bottleneck=bottleneck,
+        problem_description="p",
+    )
+    assert "Peak Memory Bandwidth" not in prompt
+    assert "- GPU: AMD Instinct MI350X" in prompt
+
+
 def test_explicit_gpu_name_is_not_scaled_by_another_device(monkeypatch, caplog):
     from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
 
@@ -542,7 +611,7 @@ def test_specs_are_unchanged_without_a_cu_count(monkeypatch):
         rocm, "_visible_hip_listing", lambda: ("GPU: 0\n    HIP_ID: 0\n", 0)
     )
     specs = get_gpu_specs("AMD Instinct MI350X")
-    assert rocm.scale_specs_to_visible_cus(specs) == specs
+    assert rocm.fit_specs_to_visible_gpu(specs) == specs
 
 
 def test_scaling_probes_amd_smi_once_per_visibility_mask(monkeypatch):
@@ -559,11 +628,11 @@ def test_scaling_probes_amd_smi_once_per_visibility_mask(monkeypatch):
     monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
     for _ in range(3):
-        assert rocm.scale_specs_to_visible_cus(specs)["cu_count"] == 128
+        assert rocm.fit_specs_to_visible_gpu(specs)["cu_count"] == 128
     assert len(calls) == 1
 
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
-    rocm.scale_specs_to_visible_cus(specs)
+    rocm.fit_specs_to_visible_gpu(specs)
     assert len(calls) == 2
 
 
@@ -572,10 +641,10 @@ def test_scaling_does_not_cache_a_missing_amd_smi(monkeypatch):
 
     specs = get_gpu_specs("AMD Instinct MI350X")
     monkeypatch.setattr(rocm, "_run_amd_smi", lambda args: None)
-    assert rocm.scale_specs_to_visible_cus(specs) == specs
+    assert rocm.fit_specs_to_visible_gpu(specs) == specs
 
     _mock_visible_gpu(monkeypatch, "0x75b0", 128)
-    assert rocm.scale_specs_to_visible_cus(specs)["cu_count"] == 128
+    assert rocm.fit_specs_to_visible_gpu(specs)["cu_count"] == 128
 
 
 def test_prompt_uses_cu_labels():

@@ -36,7 +36,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from kernel_perf_agent.kernel_opt.profiler.rocm_tools import find_rocm_tool
 from triton_kernel_agent.platform.interfaces import (
@@ -93,7 +93,7 @@ def detect_amd_gpu_name() -> str | None:
 # libdrm data/amdgpu.ids, limited to products that have a spec row.
 # 0x740C is shared by MI250 and MI250X. It maps to MI250 here, and
 # _sku_for_chip picks MI250X when the device reports that board's CU count.
-# Virtual function ids map to their parent SKU. scale_specs_to_visible_cus
+# Virtual function ids map to their parent SKU. fit_specs_to_visible_gpu
 # adjusts the row to the CU count the guest actually sees.
 _CHIP_ID_TO_SKU = {
     0x738C: "AMD Instinct MI100",
@@ -144,8 +144,8 @@ def _parse_amd_smi_hip_index(text: str) -> dict[int, int]:
     return mapping
 
 
-def _parse_amd_smi_asic_field(text: str, field: str, base: int) -> dict[int, int]:
-    """Map an ``amd-smi`` GPU index to an integer ASIC field."""
+def _parse_amd_smi_field(text: str, field: str, base: int) -> dict[int, int]:
+    """Map an ``amd-smi`` GPU index to an integer field."""
     index = None
     parsed: dict[int, int] = {}
     for line in text.splitlines():
@@ -161,7 +161,7 @@ def _parse_amd_smi_asic_field(text: str, field: str, base: int) -> dict[int, int
 
 def _parse_amd_smi_device_ids(text: str) -> dict[int, int]:
     """Map an ``amd-smi`` GPU index to its ``DEVICE_ID``."""
-    return _parse_amd_smi_asic_field(text, "DEVICE_ID", 16)
+    return _parse_amd_smi_field(text, "DEVICE_ID", 16)
 
 
 def _amd_smi_device_id(list_text: str, asic_text: str, hip_id: int) -> int | None:
@@ -173,7 +173,7 @@ def _amd_smi_device_id(list_text: str, asic_text: str, hip_id: int) -> int | Non
 def _amd_smi_cu_count(list_text: str, asic_text: str, hip_id: int) -> int | None:
     """``NUM_COMPUTE_UNITS`` of the GPU torch exposes as ``hip_id``."""
     index = _parse_amd_smi_hip_index(list_text).get(hip_id, hip_id)
-    return _parse_amd_smi_asic_field(asic_text, "NUM_COMPUTE_UNITS", 10).get(index)
+    return _parse_amd_smi_field(asic_text, "NUM_COMPUTE_UNITS", 10).get(index)
 
 
 def _find_amd_smi() -> str | None:
@@ -322,33 +322,43 @@ def _visible_asic_or_none() -> tuple[str, str, int] | None:
 
 _ROCM_VISIBILITY_VARS = ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
 
-# (DEVICE_ID, NUM_COMPUTE_UNITS) of the first visible GPU, per visibility mask.
-# Workers pin a different HIP_VISIBLE_DEVICES, so the masks are the key.
-_VISIBLE_CHIP_AND_CUS_CACHE: dict[
-    tuple[str | None, ...], tuple[int | None, int | None]
-] = {}
+
+class _VisibleGpu(NamedTuple):
+    chip: int | None = None
+    cus: int | None = None
+    vram_mb: int | None = None
+    bandwidth_gbps: int | None = None
 
 
-def _visible_chip_and_cus() -> tuple[int | None, int | None]:
-    """``(DEVICE_ID, NUM_COMPUTE_UNITS)`` of the first visible GPU.
+# The first visible GPU per visibility mask. Workers pin a different
+# HIP_VISIBLE_DEVICES, so the masks are the key.
+_VISIBLE_GPU_CACHE: dict[tuple[str | None, ...], _VisibleGpu] = {}
+
+
+def _visible_gpu() -> _VisibleGpu:
+    """Device id, CU count and memory of the first visible GPU.
 
     Each miss runs ``amd-smi``. A missing ``amd-smi`` or an empty visible
     list is not cached, so a later call can still succeed.
     """
     key = tuple(os.environ.get(name) for name in _ROCM_VISIBILITY_VARS)
-    cached = _VISIBLE_CHIP_AND_CUS_CACHE.get(key)
+    cached = _VISIBLE_GPU_CACHE.get(key)
     if cached is not None:
         return cached
     found = _visible_asic_or_none()
     if found is None:
-        return None, None
+        return _VisibleGpu()
     asic, listed, hip_id = found
-    result = (
-        _amd_smi_device_id(listed, asic, hip_id),
-        _amd_smi_cu_count(listed, asic, hip_id),
+    index = _parse_amd_smi_hip_index(listed).get(hip_id, hip_id)
+    vram = _run_amd_smi(["static", "--vram"]) or ""
+    gpu = _VisibleGpu(
+        chip=_amd_smi_device_id(listed, asic, hip_id),
+        cus=_amd_smi_cu_count(listed, asic, hip_id),
+        vram_mb=_parse_amd_smi_field(vram, "SIZE", 10).get(index),
+        bandwidth_gbps=_parse_amd_smi_field(vram, "MAX_BANDWIDTH", 10).get(index),
     )
-    _VISIBLE_CHIP_AND_CUS_CACHE[key] = result
-    return result
+    _VISIBLE_GPU_CACHE[key] = gpu
+    return gpu
 
 
 # Compute peaks scale with the CU count at a fixed clock.
@@ -361,45 +371,90 @@ _CU_SCALED_PEAK_KEYS = (
     "fp32_packed_tflops",
 )
 
+# A reported memory size or bandwidth below this share of the row is a partition.
+_PARTITION_SHARE = 0.95
 
-def scale_specs_to_visible_cus(specs: dict[str, Any]) -> dict[str, Any]:
-    """Scale a spec row to the CU count the visible GPU reports.
 
-    A virtual function or a compute partition exposes fewer CUs than the
-    full device, so the row's compute peaks would overstate what the kernel
-    can reach. Memory bandwidth is not scaled: the share a partition gets
-    depends on its memory mode. Specs are returned unchanged when no GPU is
-    visible, when it is not the row's SKU, or when it reports at least as
-    many CUs as the row.
-    """
+def _scale_compute_to_cus(specs: dict[str, Any], cus: int | None) -> dict[str, Any]:
     expected = specs.get("cu_count")
-    if not expected:
+    if not expected or not cus or cus >= expected:
         return specs
-    chip, detected = _visible_chip_and_cus()
-    if (
-        not detected
-        or detected >= expected
-        or chip is None
-        or _sku_for_chip(chip, detected) != specs.get("name")
-    ):
-        return specs
-
-    ratio = detected / expected
+    ratio = cus / expected
     scaled = dict(specs)
     for key in _CU_SCALED_PEAK_KEYS:
         if scaled.get(key) is not None:
             scaled[key] = round(scaled[key] * ratio, 1)
-    scaled["cu_count"] = scaled["sm_count"] = detected
+    scaled["cu_count"] = scaled["sm_count"] = cus
     logger.warning(
         "%s reports %d compute units, the spec row has %d (virtual function "
-        "or compute partition). Compute peaks are scaled by %.3f. Peak memory "
-        "bandwidth stays at the full-device value.",
+        "or compute partition). Compute peaks are scaled by %.3f.",
         specs["name"],
-        detected,
+        cus,
         expected,
         ratio,
     )
     return scaled
+
+
+def _fit_memory_to_gpu(specs: dict[str, Any], gpu: _VisibleGpu) -> dict[str, Any]:
+    memory_gb = specs.get("memory_gb")
+    peak_bw = specs.get("peak_memory_bw_gbps")
+    reported_gb = gpu.vram_mb / 1024 if gpu.vram_mb else None
+    low_memory = bool(
+        memory_gb and reported_gb and reported_gb < _PARTITION_SHARE * memory_gb
+    )
+    low_bandwidth = bool(
+        peak_bw
+        and gpu.bandwidth_gbps
+        and gpu.bandwidth_gbps < _PARTITION_SHARE * peak_bw
+    )
+    if not (low_memory or low_bandwidth):
+        return specs
+
+    fitted = dict(specs)
+    if low_memory:
+        fitted["memory_gb"] = round(reported_gb)
+    if low_bandwidth:
+        fitted["peak_memory_bw_gbps"] = gpu.bandwidth_gbps
+        logger.warning(
+            "%s reports %d GB/s peak memory bandwidth, the spec row has %d. "
+            "The reported value is used.",
+            specs["name"],
+            gpu.bandwidth_gbps,
+            peak_bw,
+        )
+    else:
+        fitted["peak_memory_bw_gbps"] = None
+        logger.warning(
+            "%s reports %d GB of memory, the spec row has %d (virtual function "
+            "or memory partition), and amd-smi reports the full-device "
+            "bandwidth. The bandwidth share of this device is unknown, so "
+            "memory SOL is not measured.",
+            specs["name"],
+            round(reported_gb),
+            memory_gb,
+        )
+    return fitted
+
+
+def fit_specs_to_visible_gpu(specs: dict[str, Any]) -> dict[str, Any]:
+    """Fit a spec row to the compute units and memory the visible GPU reports.
+
+    A virtual function or a compute partition exposes fewer CUs than the full
+    device, so compute peaks scale with the CU count. Its memory share is not
+    proportional to that, so memory comes from what ``amd-smi`` reports:
+    a smaller VRAM size replaces ``memory_gb``, and a lower bandwidth replaces
+    the row's peak. When the VRAM is smaller but the reported bandwidth is the
+    full-device value, the share is unknown and ``peak_memory_bw_gbps`` is
+    ``None``, which leaves memory SOL unmeasured.
+
+    Specs are returned unchanged when no GPU is visible, when it is not the
+    row's SKU, or when it reports at least the row's CUs and memory.
+    """
+    gpu = _visible_gpu()
+    if gpu.chip is None or _sku_for_chip(gpu.chip, gpu.cus) != specs.get("name"):
+        return specs
+    return _fit_memory_to_gpu(_scale_compute_to_cus(specs, gpu.cus), gpu)
 
 
 # ---------------------------------------------------------------------------
@@ -568,7 +623,7 @@ class ROCmAcceleratorSpecsProvider(AcceleratorSpecsProvider):
                 "To add a row, edit "
                 "kernel_perf_agent/kernel_opt/diagnose_prompt/gpu_specs_database.py"
             )
-        return scale_specs_to_visible_cus(specs)
+        return fit_specs_to_visible_gpu(specs)
 
 
 class ROCmKernelProfilerWrapper(KernelProfilerBase):
@@ -731,7 +786,7 @@ class ROCmBottleneckAnalyzer(BottleneckAnalyzerBase):
             provider = get_model_provider(self._openai_model)
             gpu_specs = get_gpu_specs(gpu_name)
             if gpu_specs is not None:
-                gpu_specs = scale_specs_to_visible_cus(gpu_specs)
+                gpu_specs = fit_specs_to_visible_gpu(gpu_specs)
 
             self._delegate = BottleneckAnalyzer(
                 provider=provider,

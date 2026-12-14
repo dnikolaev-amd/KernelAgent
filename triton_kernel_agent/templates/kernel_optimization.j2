@@ -21,7 +21,9 @@ TASK: Optimize the following Triton kernel based on hardware profiling analysis 
 ## TARGET GPU
 - GPU: {{ gpu_specs.name }}
 - Architecture: {{ gpu_specs.architecture }}
+{% if gpu_specs.peak_memory_bw_gbps %}
 - Peak Memory Bandwidth: {{ gpu_specs.peak_memory_bw_gbps }} GB/s
+{% endif %}
 {% if gpu_specs.peak_fp32_tflops %}
 - Peak FP32: {{ gpu_specs.peak_fp32_tflops }} TFLOPS
 {% if gpu_specs.fp32_packed_tflops %}
