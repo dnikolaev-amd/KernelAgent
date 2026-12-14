@@ -655,7 +655,7 @@ def _parse_pmc_csv(csv_path: Path, kernel_name: str) -> dict[str, Any]:
         with csv_path.open(newline="") as f:
             reader = csv.DictReader(f)
             rows = list(reader)
-    except Exception:
+    except (OSError, csv.Error, UnicodeDecodeError):
         return {}
 
     if not rows:
@@ -714,7 +714,7 @@ def _parse_pmc_csv(csv_path: Path, kernel_name: str) -> dict[str, Any]:
     aggregated: dict[str, float] = {}
     counter_cols = [
         k
-        for k in rows[0].keys()
+        for k in rows[0]
         if k
         not in (
             "Index",

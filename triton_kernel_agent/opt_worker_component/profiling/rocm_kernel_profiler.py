@@ -21,10 +21,10 @@ import logging
 import subprocess
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 
 from kernel_perf_agent.kernel_opt.profiler.rocprof_profiler import (
     load_rocm_metrics,
@@ -61,10 +61,10 @@ class ROCmProfilerResults:
     in the optimization pipeline.
     """
 
-    metrics: Dict[str, Any]
+    metrics: dict[str, Any]
     metadata: ROCmProfilerMetadata
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "metrics": self.metrics,
             "metadata": asdict(self.metadata),
@@ -208,7 +208,9 @@ class ROCmKernelProfiler:
                         kernel_file=str(kernel_file),
                         problem_file=str(problem_file),
                         round_num=round_num,
-                        timestamp=datetime.utcnow().isoformat() + "Z",
+                        timestamp=datetime.now(timezone.utc)
+                        .isoformat()
+                        .replace("+00:00", "Z"),
                         rocprof_bin=self.rocprof_bin,
                     ),
                 )
@@ -244,9 +246,8 @@ class ROCmKernelProfiler:
                     )
                     return None
                 if is_final:
-                    self.logger.error(
-                        f"❌ Unexpected error during profiling (final attempt): {e}",
-                        exc_info=True,
+                    self.logger.exception(
+                        "❌ Unexpected error during profiling (final attempt)"
                     )
                     return None
                 self.logger.debug(

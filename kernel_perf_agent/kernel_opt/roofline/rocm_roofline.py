@@ -256,8 +256,10 @@ class ROCmRooflineAnalyzer:
         if self.config.early_stop and result.at_roofline:
             return (
                 True,
-                f"At roofline ({result.efficiency_pct:.1f}% SOL >= "
-                f"{self.config.threshold_pct}%)",
+                (
+                    f"At roofline ({result.efficiency_pct:.1f}% SOL >= "
+                    f"{self.config.threshold_pct}%)"
+                ),
             )
 
         if len(self._efficiency_history) >= self.config.convergence_rounds:
@@ -266,8 +268,10 @@ class ROCmRooflineAnalyzer:
             if improvement < self.config.min_improvement_pct:
                 return (
                     True,
-                    f"Converged (improvement {improvement:.2f}% < "
-                    f"{self.config.min_improvement_pct}%)",
+                    (
+                        f"Converged (improvement {improvement:.2f}% < "
+                        f"{self.config.min_improvement_pct}%)"
+                    ),
                 )
 
         return False, ""

@@ -20,8 +20,8 @@ from .rocm_kernel_profiler import ROCmKernelProfiler
 from .rocprof_wrapper_factory import ROCmWrapperFactory
 
 __all__ = [
-    "NCUWrapperFactory",
     "KernelProfiler",
-    "ROCmWrapperFactory",
+    "NCUWrapperFactory",
     "ROCmKernelProfiler",
+    "ROCmWrapperFactory",
 ]
