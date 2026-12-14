@@ -192,8 +192,8 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "name": "AMD Instinct MI300X",
         "architecture": "CDNA3",
         "gfx_target": "gfx942",
-        # Half the 163.4 FP32 vector headline. Measured non-packed FP32 reaches
-        # about 105 to 111 TFLOPS, so compute SOL can saturate on plain code.
+        # Non-packed peak, half the 163.4 packed headline. gfx942 counts a
+        # packed FMA once, so this peak matches that count.
         "peak_fp32_tflops": 81.7,
         "peak_fp64_tflops": 81.7,  # vector FP64
         "peak_fp16_vector_tflops": 81.7,  # non-packed; a packed FMA counts once
@@ -217,7 +217,7 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "name": "AMD Instinct MI325X",
         "architecture": "CDNA3",
         "gfx_target": "gfx942",
-        # Half the 163.4 FP32 vector headline, same as MI300X.
+        # Same non-packed peak as MI300X. gfx942 counts a packed FMA once.
         "peak_fp32_tflops": 81.7,
         "peak_fp64_tflops": 81.7,  # vector FP64
         "peak_fp16_vector_tflops": 81.7,  # non-packed; a packed FMA counts once
@@ -241,8 +241,8 @@ _GPU_SPECS_DATABASE: dict[str, dict[str, object]] = {
         "name": "AMD Instinct MI300A",
         "architecture": "CDNA3",
         "gfx_target": "gfx942",
-        # Half the 122.6 FP32 vector headline. Non-packed FP32 can saturate
-        # this as it does on MI300X.
+        # Non-packed peak, half the 122.6 packed headline. gfx942 counts a
+        # packed FMA once, so this peak matches that count.
         "peak_fp32_tflops": 61.3,
         "peak_fp64_tflops": 61.3,  # vector FP64
         "peak_fp16_vector_tflops": 61.3,  # non-packed; a packed FMA counts once
