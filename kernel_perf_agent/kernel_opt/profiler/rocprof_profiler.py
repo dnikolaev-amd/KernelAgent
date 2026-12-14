@@ -34,12 +34,13 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+from kernel_perf_agent.kernel_opt.profiler.rocm_tools import find_rocm_tool
 
 # ---------------------------------------------------------------------------
 # Hardware counter sets collected via rocprof -i <input_file>
@@ -158,27 +159,11 @@ ROCM_METRIC_KEYS = [
 
 
 def _find_rocprof() -> str:
-    """Find ``rocprofv3`` beside this Python, then on PATH, then ``/opt/rocm``.
-
-    ROCm 10 and later install ``rocprofv3`` beside the Python interpreter.
-    That copy matches this PyTorch. A venv python is often a symlink, so the
-    symlink's directory is checked first. The resolved interpreter is checked
-    after PATH: on a system Python it can point at another ROCm's tools.
-    ``/opt/rocm/bin/rocprofv3`` is the layout from older ROCm.
-    """
-    sibling = Path(sys.executable).with_name("rocprofv3")
-    if sibling.is_file():
-        return str(sibling)
-    found = shutil.which("rocprofv3")
-    if found:
-        return found
-    resolved = Path(sys.executable).resolve().with_name("rocprofv3")
-    if resolved.is_file():
-        return str(resolved)
-    bundled = Path("/opt/rocm/bin/rocprofv3")
-    if bundled.is_file():
-        return str(bundled)
-    raise FileNotFoundError("rocprofv3 not found. Install ROCm 10.1 or later.")
+    """Find ``rocprofv3``. ROCm 10.1 or later is required."""
+    found = find_rocm_tool("rocprofv3")
+    if found is None:
+        raise FileNotFoundError("rocprofv3 not found. Install ROCm 10.1 or later.")
+    return found
 
 
 def profile_triton_kernel_rocm(

@@ -35,10 +35,10 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
+from kernel_perf_agent.kernel_opt.profiler.rocm_tools import find_rocm_tool
 from triton_kernel_agent.platform.interfaces import (
     AcceleratorSpecsProvider,
     BottleneckAnalyzerBase,
@@ -79,7 +79,7 @@ def detect_amd_gpu_name() -> str | None:
     chip = _amd_smi_device_id(listed, asic, hip_id)
     if chip is None:
         return None
-    sku = _CHIP_ID_TO_SKU.get(chip)
+    sku = _sku_for_chip(chip, _amd_smi_cu_count(listed, asic, hip_id))
     if sku is None:
         raise ValueError(
             f"Unknown AMD device id 0x{chip:04x}. Add a row to "
@@ -91,7 +91,8 @@ def detect_amd_gpu_name() -> str | None:
 
 
 # libdrm data/amdgpu.ids, limited to products that have a spec row.
-# 0x740C is MI250 here. An MI250X board that reports 0x740C gets MI250 specs.
+# 0x740C is shared by MI250 and MI250X. It maps to MI250 here, and
+# _sku_for_chip picks MI250X when the device reports that board's CU count.
 # Virtual function ids map to their parent SKU. scale_specs_to_visible_cus
 # adjusts the row to the CU count the guest actually sees.
 _CHIP_ID_TO_SKU = {
@@ -111,6 +112,13 @@ _CHIP_ID_TO_SKU = {
     0x75B0: "AMD Instinct MI350X",
     0x75B3: "AMD Instinct MI355X",
 }
+
+_CHIP_AND_CUS_TO_SKU = {(0x740C, 110): "AMD Instinct MI250X"}
+
+
+def _sku_for_chip(chip: int, cu_count: int | None) -> str | None:
+    """Spec row name for a device id, refined by the CU count when ids are shared."""
+    return _CHIP_AND_CUS_TO_SKU.get((chip, cu_count)) or _CHIP_ID_TO_SKU.get(chip)
 
 
 def _parse_amd_smi_gpu_ids(text: str) -> list[int]:
@@ -169,27 +177,8 @@ def _amd_smi_cu_count(list_text: str, asic_text: str, hip_id: int) -> int | None
 
 
 def _find_amd_smi() -> str | None:
-    """Find ``amd-smi`` beside this Python, then on PATH, then ``/opt/rocm``.
-
-    Same order as ``rocprofv3``. ROCm 10 and later install both beside the
-    Python interpreter. A venv python is often a symlink, so the symlink's
-    directory is checked first. The resolved interpreter is checked after
-    PATH: on a system Python it can point at another ROCm's tools.
-    ``/opt/rocm/bin/amd-smi`` is the layout from older ROCm.
-    """
-    sibling = Path(sys.executable).with_name("amd-smi")
-    if sibling.is_file():
-        return str(sibling)
-    found = shutil.which("amd-smi")
-    if found:
-        return found
-    resolved = Path(sys.executable).resolve().with_name("amd-smi")
-    if resolved.is_file():
-        return str(resolved)
-    bundled = Path("/opt/rocm/bin/amd-smi")
-    if bundled.is_file():
-        return str(bundled)
-    return None
+    """Find ``amd-smi`` with the same search order as ``rocprofv3``."""
+    return find_rocm_tool("amd-smi")
 
 
 def _run_amd_smi(args: list[str]) -> str | None:
@@ -331,6 +320,37 @@ def _visible_asic_or_none() -> tuple[str, str, int] | None:
         return None
 
 
+_ROCM_VISIBILITY_VARS = ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+
+# (DEVICE_ID, NUM_COMPUTE_UNITS) of the first visible GPU, per visibility mask.
+# Workers pin a different HIP_VISIBLE_DEVICES, so the masks are the key.
+_VISIBLE_CHIP_AND_CUS_CACHE: dict[
+    tuple[str | None, ...], tuple[int | None, int | None]
+] = {}
+
+
+def _visible_chip_and_cus() -> tuple[int | None, int | None]:
+    """``(DEVICE_ID, NUM_COMPUTE_UNITS)`` of the first visible GPU.
+
+    Each miss runs ``amd-smi``. A missing ``amd-smi`` or an empty visible
+    list is not cached, so a later call can still succeed.
+    """
+    key = tuple(os.environ.get(name) for name in _ROCM_VISIBILITY_VARS)
+    cached = _VISIBLE_CHIP_AND_CUS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    found = _visible_asic_or_none()
+    if found is None:
+        return None, None
+    asic, listed, hip_id = found
+    result = (
+        _amd_smi_device_id(listed, asic, hip_id),
+        _amd_smi_cu_count(listed, asic, hip_id),
+    )
+    _VISIBLE_CHIP_AND_CUS_CACHE[key] = result
+    return result
+
+
 # Compute peaks scale with the CU count at a fixed clock.
 _CU_SCALED_PEAK_KEYS = (
     "peak_fp32_tflops",
@@ -349,19 +369,18 @@ def scale_specs_to_visible_cus(specs: dict[str, Any]) -> dict[str, Any]:
     full device, so the row's compute peaks would overstate what the kernel
     can reach. Memory bandwidth is not scaled: the share a partition gets
     depends on its memory mode. Specs are returned unchanged when no GPU is
-    visible, when it is not the row's SKU, or when the counts agree.
+    visible, when it is not the row's SKU, or when it reports at least as
+    many CUs as the row.
     """
     expected = specs.get("cu_count")
-    found = _visible_asic_or_none()
-    if not expected or found is None:
+    if not expected:
         return specs
-    asic, listed, hip_id = found
-    detected = _amd_smi_cu_count(listed, asic, hip_id)
-    chip = _amd_smi_device_id(listed, asic, hip_id)
+    chip, detected = _visible_chip_and_cus()
     if (
         not detected
-        or detected == expected
-        or _CHIP_ID_TO_SKU.get(chip) != specs.get("name")
+        or detected >= expected
+        or chip is None
+        or _sku_for_chip(chip, detected) != specs.get("name")
     ):
         return specs
 

@@ -416,6 +416,38 @@ def test_unknown_device_id_asks_for_a_database_row(monkeypatch):
     assert "_CHIP_ID_TO_SKU" in str(exc.value)
 
 
+@pytest.mark.parametrize(
+    "cu_count, expected",
+    [
+        (110, "AMD Instinct MI250X"),
+        (104, "AMD Instinct MI250"),
+        (None, "AMD Instinct MI250"),
+    ],
+)
+def test_shared_device_id_is_resolved_by_cu_count(monkeypatch, cu_count, expected):
+    from triton_kernel_agent.platform import rocm
+
+    cu_line = f"        NUM_COMPUTE_UNITS: {cu_count}\n" if cu_count else ""
+    monkeypatch.setattr(
+        rocm,
+        "_run_amd_smi",
+        lambda args: f"GPU: 0\n    ASIC:\n        DEVICE_ID: 0x740c\n{cu_line}",
+    )
+    monkeypatch.setattr(
+        rocm, "_visible_hip_listing", lambda: ("GPU: 0\n    HIP_ID: 0\n", 0)
+    )
+    assert rocm.detect_amd_gpu_name() == expected
+
+
+@pytest.fixture(autouse=True)
+def _clear_visible_cus_cache():
+    from triton_kernel_agent.platform import rocm
+
+    rocm._VISIBLE_CHIP_AND_CUS_CACHE.clear()
+    yield
+    rocm._VISIBLE_CHIP_AND_CUS_CACHE.clear()
+
+
 def _mock_visible_gpu(monkeypatch, device_id, cu_count):
     from triton_kernel_agent.platform import rocm
 
@@ -470,6 +502,25 @@ def test_specs_are_unchanged_when_the_cu_count_matches(monkeypatch, caplog):
     assert "compute units" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    "device_id, cu_count, name",
+    [
+        ("0x740c", 110, "AMD Instinct MI250X"),
+        ("0x740c", 104, "AMD Instinct MI250"),
+        ("0x75b0", 300, "AMD Instinct MI350X"),
+    ],
+)
+def test_specs_are_never_scaled_up(monkeypatch, caplog, device_id, cu_count, name):
+    from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
+
+    _mock_visible_gpu(monkeypatch, device_id, cu_count)
+    with caplog.at_level("WARNING"):
+        specs = ROCmAcceleratorSpecsProvider().get_specs()
+
+    assert specs == get_gpu_specs(name)
+    assert "compute units" not in caplog.text
+
+
 def test_explicit_gpu_name_is_not_scaled_by_another_device(monkeypatch, caplog):
     from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
 
@@ -492,6 +543,39 @@ def test_specs_are_unchanged_without_a_cu_count(monkeypatch):
     )
     specs = get_gpu_specs("AMD Instinct MI350X")
     assert rocm.scale_specs_to_visible_cus(specs) == specs
+
+
+def test_scaling_probes_amd_smi_once_per_visibility_mask(monkeypatch):
+    from triton_kernel_agent.platform import rocm
+
+    _mock_visible_gpu(monkeypatch, "0x75b0", 128)
+    calls = []
+    real = rocm._visible_asic_or_none
+    monkeypatch.setattr(
+        rocm, "_visible_asic_or_none", lambda: calls.append(1) or real()
+    )
+    specs = get_gpu_specs("AMD Instinct MI350X")
+
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
+    for _ in range(3):
+        assert rocm.scale_specs_to_visible_cus(specs)["cu_count"] == 128
+    assert len(calls) == 1
+
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    rocm.scale_specs_to_visible_cus(specs)
+    assert len(calls) == 2
+
+
+def test_scaling_does_not_cache_a_missing_amd_smi(monkeypatch):
+    from triton_kernel_agent.platform import rocm
+
+    specs = get_gpu_specs("AMD Instinct MI350X")
+    monkeypatch.setattr(rocm, "_run_amd_smi", lambda args: None)
+    assert rocm.scale_specs_to_visible_cus(specs) == specs
+
+    _mock_visible_gpu(monkeypatch, "0x75b0", 128)
+    assert rocm.scale_specs_to_visible_cus(specs)["cu_count"] == 128
 
 
 def test_prompt_uses_cu_labels():
@@ -1623,10 +1707,10 @@ def test_find_amd_smi_beside_python_before_resolved_path(monkeypatch, tmp_path):
     sibling = link_dir / "amd-smi"
     sibling.write_text("")
     monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm.shutil.which",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.shutil.which",
         lambda _name: "/usr/bin/amd-smi",
     )
-    monkeypatch.setattr("triton_kernel_agent.platform.rocm.sys.executable", str(python))
+    monkeypatch.setattr("kernel_perf_agent.kernel_opt.profiler.rocm_tools.sys.executable", str(python))
     assert _find_amd_smi() == str(sibling)
 
 
@@ -1643,10 +1727,10 @@ def test_find_amd_smi_path_beats_resolved_python(monkeypatch, tmp_path):
     python.symlink_to(real_python)
     (real_dir / "amd-smi").write_text("")
     monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm.shutil.which",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.shutil.which",
         lambda _name: "/usr/bin/amd-smi",
     )
-    monkeypatch.setattr("triton_kernel_agent.platform.rocm.sys.executable", str(python))
+    monkeypatch.setattr("kernel_perf_agent.kernel_opt.profiler.rocm_tools.sys.executable", str(python))
     assert _find_amd_smi() == "/usr/bin/amd-smi"
 
 
@@ -1664,9 +1748,9 @@ def test_find_amd_smi_resolved_python_when_no_path(monkeypatch, tmp_path):
     resolved = real_dir / "amd-smi"
     resolved.write_text("")
     monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm.shutil.which", lambda _name: None
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.shutil.which", lambda _name: None
     )
-    monkeypatch.setattr("triton_kernel_agent.platform.rocm.sys.executable", str(python))
+    monkeypatch.setattr("kernel_perf_agent.kernel_opt.profiler.rocm_tools.sys.executable", str(python))
     assert _find_amd_smi() == str(resolved)
 
 
@@ -1677,10 +1761,10 @@ def test_amd_smi_path_beats_opt_rocm_when_no_sibling(monkeypatch, tmp_path):
     python.write_text("")
     bundled = Path("/opt/rocm/bin/amd-smi")
     monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm.shutil.which",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.shutil.which",
         lambda name: "/usr/bin/amd-smi" if name == "amd-smi" else None,
     )
-    monkeypatch.setattr("triton_kernel_agent.platform.rocm.sys.executable", str(python))
+    monkeypatch.setattr("kernel_perf_agent.kernel_opt.profiler.rocm_tools.sys.executable", str(python))
     real_is_file = Path.is_file
 
     def is_file(self):
@@ -1699,9 +1783,9 @@ def test_find_amd_smi_uses_opt_rocm_bin(monkeypatch, tmp_path):
     python.write_text("")
     bundled = Path("/opt/rocm/bin/amd-smi")
     monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm.shutil.which", lambda _name: None
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.shutil.which", lambda _name: None
     )
-    monkeypatch.setattr("triton_kernel_agent.platform.rocm.sys.executable", str(python))
+    monkeypatch.setattr("kernel_perf_agent.kernel_opt.profiler.rocm_tools.sys.executable", str(python))
     real_is_file = Path.is_file
 
     def is_file(self):
@@ -1813,6 +1897,28 @@ def test_explicit_gpu_ids_still_check_the_requested_platform(monkeypatch, tmp_pa
     assert manager("noop", tmp_path / "noop-explicit").gpu_ids == [0]
 
 
+@pytest.mark.parametrize(
+    "vendor, target_platform, hides_cuda_mask",
+    [("rocm", "rocm", True), ("nvidia", "cuda", False)],
+)
+def test_explicit_gpu_ids_use_the_detected_vendor(
+    monkeypatch, tmp_path, vendor, target_platform, hides_cuda_mask
+):
+    from triton_kernel_agent.opt_manager import OptimizationManager
+
+    monkeypatch.setattr(
+        "triton_kernel_agent.opt_manager._select_gpus",
+        lambda requested=None: (vendor, [0, 1]),
+    )
+    manager = OptimizationManager(
+        strategy="greedy", num_workers=1, gpu_ids=[1], log_dir=tmp_path / vendor
+    )
+
+    assert manager.gpu_ids == [1]
+    assert manager.worker_kwargs["target_platform"] == target_platform
+    assert manager._hide_caller_cuda_mask is hides_cuda_mask
+
+
 def test_amd_strategy_config_omits_gpu_name():
     from omegaconf import OmegaConf
 
@@ -1836,11 +1942,11 @@ def test_rocprof_beside_symlink_beats_resolved_and_path(monkeypatch, tmp_path):
     sibling.write_text("")
     (real_dir / "rocprofv3").write_text("")
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.shutil.which",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.shutil.which",
         lambda _name: "/usr/bin/rocprofv3",
     )
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.sys.executable",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.sys.executable",
         str(python),
     )
     assert _find_rocprof() == str(sibling)
@@ -1859,11 +1965,11 @@ def test_rocprof_path_beats_resolved_python(monkeypatch, tmp_path):
     python.symlink_to(real_python)
     (real_dir / "rocprofv3").write_text("")
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.shutil.which",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.shutil.which",
         lambda _name: "/usr/bin/rocprofv3",
     )
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.sys.executable",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.sys.executable",
         str(python),
     )
     assert _find_rocprof() == "/usr/bin/rocprofv3"
@@ -1883,11 +1989,11 @@ def test_rocprof_resolved_python_when_no_path(monkeypatch, tmp_path):
     resolved = real_dir / "rocprofv3"
     resolved.write_text("")
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.shutil.which",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.shutil.which",
         lambda _name: None,
     )
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.sys.executable",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.sys.executable",
         str(python),
     )
     assert _find_rocprof() == str(resolved)
@@ -1900,11 +2006,11 @@ def test_rocprof_path_is_used_when_no_sibling(monkeypatch, tmp_path):
     python.write_text("")
     bundled = Path("/opt/rocm/bin/rocprofv3")
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.shutil.which",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.shutil.which",
         lambda name: "/usr/bin/rocprofv3" if name == "rocprofv3" else None,
     )
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.sys.executable",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.sys.executable",
         str(python),
     )
     real_is_file = Path.is_file
@@ -1925,11 +2031,11 @@ def test_rocprof_old_opt_rocm_bin_is_last_resort(monkeypatch, tmp_path):
     python.write_text("")
     bundled = Path("/opt/rocm/bin/rocprofv3")
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.shutil.which",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.shutil.which",
         lambda _name: None,
     )
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.sys.executable",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.sys.executable",
         str(python),
     )
     real_is_file = Path.is_file
@@ -1949,11 +2055,11 @@ def test_rocprof_missing_raises(monkeypatch, tmp_path):
     python = tmp_path / "python"
     python.write_text("")
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.shutil.which",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.shutil.which",
         lambda _name: None,
     )
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.sys.executable",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.sys.executable",
         str(python),
     )
     monkeypatch.setattr(Path, "is_file", lambda _self: False)
@@ -1975,11 +2081,11 @@ def test_profiler_uses_the_rocprof_beside_python(monkeypatch, tmp_path):
     sibling = link_dir / "rocprofv3"
     sibling.write_text("")
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.shutil.which",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.shutil.which",
         lambda _name: "/usr/bin/rocprofv3",
     )
     monkeypatch.setattr(
-        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.sys.executable",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.sys.executable",
         str(python),
     )
     profiler = ROCmKernelProfiler(
@@ -2119,7 +2225,7 @@ def test_path_binaries_use_nvidia_unless_hip_visible_devices(monkeypatch, tmp_pa
     # Lookup checks beside this Python before PATH. Point it at a directory
     # with no sibling so the fakes above are the binaries under test.
     monkeypatch.setattr(
-        "triton_kernel_agent.platform.rocm.sys.executable",
+        "kernel_perf_agent.kernel_opt.profiler.rocm_tools.sys.executable",
         str(tmp_path / "python"),
     )
     monkeypatch.setenv("PATH", str(bindir))

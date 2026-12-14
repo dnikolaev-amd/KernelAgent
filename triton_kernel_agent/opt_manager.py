@@ -432,30 +432,24 @@ class OptimizationManager:
         # "collapsed" multi-GPU design: a single shared object per GPU
         # acts as both ``benchmark_lock`` and ``profiling_semaphore``.
         requested = "rocm" if _uses_rocm_gpu_list(platform) else None
-        if gpu_ids:
-            # The caller chose the ids. Detection only checks the request and
-            # the config vendor. Without listed GPUs there is nothing to check.
-            self.gpu_ids = list(gpu_ids)
-            if platform != "noop":
-                vendor, detected = _select_gpus(requested)
-                if detected:
-                    _check_requested_platform(platform, vendor, detected)
-                    _check_config_matches_vendor(vendor, self.worker_kwargs)
-        elif platform == "noop":
+        if platform == "noop":
             # A dry run does not need a listed GPU. gpu 0 only names the lock.
-            self.gpu_ids = [0]
+            self.gpu_ids = list(gpu_ids) if gpu_ids else [0]
         else:
             # The visibility rules choose the vendor. A requested ROCm
             # platform reads the HIP ids, and the mask restricts that list.
+            # Caller ids replace the detected list but the vendor is still
+            # detected, and without listed GPUs there is nothing to check.
             # An explicit platform or component dict is kept. The detected
             # vendor replaces the platform only when the caller omitted it.
             vendor, detected = _select_gpus(requested)
-            _check_requested_platform(platform, vendor, detected)
+            if detected or not gpu_ids:
+                _check_requested_platform(platform, vendor, detected)
             if detected:
                 _check_config_matches_vendor(vendor, self.worker_kwargs)
-            self.gpu_ids = detected
-            if platform is None and detected:
-                platform = vendor
+                if platform is None:
+                    platform = vendor
+            self.gpu_ids = list(gpu_ids) if gpu_ids else detected
         if not self.gpu_ids:
             raise RuntimeError("no GPU visible")
         # An explicit string or component dict stays as the caller passed it.
