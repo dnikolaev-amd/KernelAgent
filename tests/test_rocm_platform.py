@@ -700,28 +700,29 @@ def test_collected_rocprof_csvs_keep_measured_counters(tmp_path):
     assert "fetch_size_kb" not in metrics
 
 
-def test_duration_is_the_last_triton_dispatch(tmp_path):
+def test_duration_is_the_median_triton_dispatch(tmp_path):
     stats = tmp_path / "stats.csv"
     pmc = tmp_path / "pmc.csv"
     stats.write_text(
         "Name,Calls,TotalDurationNs,AverageNs,Percentage\n"
         "at::native::vectorized_elementwise,2,3000,1500,10\n"
-        "triton_add,4,204960,51240,90\n"
+        "triton_add,4,140000,35000,90\n"
         "_reduce_kernel,4,2000,500,1\n"
     )
     Path(str(stats) + "_kernel_trace.csv").write_text(
         "Kind,Kernel_Name,Start_Timestamp,End_Timestamp\n"
         "KERNEL_DISPATCH,at::native::fill,0,1000\n"
-        "KERNEL_DISPATCH,triton_add,1000,35000\n"
-        "KERNEL_DISPATCH,triton_add,35000,55000\n"
-        "KERNEL_DISPATCH,triton_add,55000,80000\n"
-        "KERNEL_DISPATCH,triton_add,80000,100000\n"
-        "KERNEL_DISPATCH,_reduce_kernel,100000,100500\n"
-        "KERNEL_DISPATCH,at::native::fill,100500,103000\n"
+        "KERNEL_DISPATCH,triton_add,1000,21000\n"
+        "KERNEL_DISPATCH,triton_add,21000,41000\n"
+        "KERNEL_DISPATCH,triton_add,41000,61000\n"
+        "KERNEL_DISPATCH,triton_add,61000,141000\n"
+        "KERNEL_DISPATCH,_reduce_kernel,141000,141500\n"
+        "KERNEL_DISPATCH,at::native::fill,141500,144000\n"
     )
     pmc.write_text("Counter_Name,Counter_Value\nSQ_INSTS_VALU,100\n")
     metrics = _merge_rocprof_outputs(stats, pmc)
-    # Last triton_add is 20000 ns. The later _reduce_kernel is not the duration.
+    # triton_add dispatches are 20000, 20000, 20000 and 80000 ns. The median
+    # is 20000 ns. The slow last dispatch and the later _reduce_kernel are not.
     assert metrics["duration_ms"] == pytest.approx(0.02)
 
 
@@ -751,7 +752,7 @@ def test_busier_helper_kernel_is_the_profiled_dispatch(tmp_path):
         "4,triton_main,SQ_INSTS_VALU,800\n"
     )
     metrics = _merge_rocprof_outputs(stats, pmc)
-    # Last helper dispatch is 500000 ns. Last main dispatch is 100000 ns.
+    # Median helper dispatch is 500000 ns. Median main dispatch is 100000 ns.
     assert metrics["duration_ms"] == pytest.approx(0.5)
     assert metrics["sq_insts_valu"] == 40.0
 
@@ -781,7 +782,7 @@ def test_runtime_kernel_does_not_win_the_profiled_dispatch(tmp_path, runtime_ker
         "3,triton_add,SQ_INSTS_VALU,80\n"
     )
     metrics = _merge_rocprof_outputs(stats, pmc)
-    # Last triton_add is 100000 ns. The longer runtime kernel is not the duration.
+    # Median triton_add is 100000 ns. The longer runtime kernel is not the duration.
     assert metrics["duration_ms"] == pytest.approx(0.1)
     assert metrics["sq_insts_valu"] == 80.0
 

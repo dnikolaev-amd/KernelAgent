@@ -536,15 +536,16 @@ def _busiest_kernel_name(rows: list[dict[str, str]]) -> str | None:
     return best_name
 
 
-def _last_profiled_dispatch_ns(trace_path: Path, kernel_name: str) -> float | None:
-    """Duration of the last trace dispatch of ``kernel_name``.
+def _median_dispatch_ns(trace_path: Path, kernel_name: str) -> float | None:
+    """Median duration of the trace dispatches of ``kernel_name``.
 
-    The profiled process runs the kernel three times and then once more, and
-    ``rocprofv3`` records every dispatch. ``AverageNs`` is the mean of those
-    launches. A later helper kernel is not this duration.
+    The profiled process warms the kernel up and then runs it again, and
+    ``rocprofv3`` records every dispatch. One slow launch, such as the first
+    compile or the last dispatch, does not move the median. ``AverageNs``
+    counts every launch equally, so it does. A later helper kernel is not
+    this duration.
     """
-    chosen_end: float | None = None
-    chosen_duration: float | None = None
+    durations: list[float] = []
     for row in _read_csv_rows(trace_path):
         name = (row.get("Kernel_Name") or row.get("Name") or "").strip()
         if name != kernel_name:
@@ -557,18 +558,21 @@ def _last_profiled_dispatch_ns(trace_path: Path, kernel_name: str) -> float | No
             end = float(row["End_Timestamp"])
         except (KeyError, TypeError, ValueError):
             continue
-        if end < start:
-            continue
-        if chosen_end is None or end >= chosen_end:
-            chosen_end = end
-            chosen_duration = end - start
-    return chosen_duration
+        if end >= start:
+            durations.append(end - start)
+    if not durations:
+        return None
+    ordered = sorted(durations)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
 
 
 def _parse_stats_csv(csv_path: Path) -> dict[str, Any]:
     """Parse rocprofv3 stats and the kernel trace written beside them.
 
-    ``duration_ms`` is the last dispatch of the busiest non-PyTorch kernel.
+    ``duration_ms`` is the median dispatch of the busiest non-PyTorch kernel.
     A stats file with no ``AverageNs`` is not a completed profile.
     """
     resolved = _resolve_collected_csv(csv_path, "_kernel_stats.csv")
@@ -590,7 +594,7 @@ def _parse_stats_csv(csv_path: Path) -> dict[str, Any]:
     kernel_name = _busiest_kernel_name(rows)
     if kernel_name is None:
         return {"has_averagens": True}
-    duration_ns = _last_profiled_dispatch_ns(_kernel_trace_csv(csv_path), kernel_name)
+    duration_ns = _median_dispatch_ns(_kernel_trace_csv(csv_path), kernel_name)
     if duration_ns is None:
         return {"has_averagens": True}
     return {
