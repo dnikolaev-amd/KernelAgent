@@ -14,10 +14,13 @@
 
 """rocprof output parsing, counter passes, and profiling budgets."""
 
+import json
+import logging
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,8 +60,11 @@ def test_collected_rocprof_csvs_keep_measured_counters(tmp_path):
         "KERNEL_DISPATCH,kernel,0,2000000\n"
     )
     pmc.write_text(
-        "KernelName,SQ_INSTS_VALU,SQ_INSTS_SALU,TCC_HIT_sum,TCC_MISS_sum\n"
-        "kernel,900,100,80,20\n"
+        "Dispatch_Id,Kernel_Name,Counter_Name,Counter_Value\n"
+        "1,kernel,SQ_INSTS_VALU,900\n"
+        "1,kernel,SQ_INSTS_SALU,100\n"
+        "1,kernel,TCC_HIT_sum,80\n"
+        "1,kernel,TCC_MISS_sum,20\n"
     )
     metrics = _merge_rocprof_outputs(stats, pmc)
     assert metrics["duration_ms"] == 2.0
@@ -71,6 +77,23 @@ def test_collected_rocprof_csvs_keep_measured_counters(tmp_path):
     assert "sq_waves" not in metrics
     assert "tcc_ea_rdreq" not in metrics
     assert "fetch_size_kb" not in metrics
+
+
+def test_pmc_csv_without_counter_rows_is_not_a_profile(tmp_path):
+    stats = tmp_path / "stats.csv"
+    pmc = tmp_path / "pmc.csv"
+    stats.write_text(
+        "Name,Calls,TotalDurationNs,AverageNs,Percentage\n"
+        "kernel,1,2000000,2000000,100\n"
+    )
+    Path(str(stats) + "_kernel_trace.csv").write_text(
+        "Kind,Kernel_Name,Start_Timestamp,End_Timestamp\n"
+        "KERNEL_DISPATCH,kernel,0,2000000\n"
+    )
+    pmc.write_text("KernelName,SQ_INSTS_VALU\nkernel,900\n")
+
+    with pytest.raises(RuntimeError, match="no counter rows"):
+        _merge_rocprof_outputs(stats, pmc)
 
 
 def test_duration_is_the_median_triton_dispatch(tmp_path):
@@ -705,3 +728,178 @@ def test_rocprofv3_retries_ea_counter_after_nonzero_exit(tmp_path):
     assert (tmp_path / "rocprof_input_pass3_1.txt").read_text() == (
         "pmc: TCC_EA_WRREQ_sum\n"
     )
+
+
+_PROFILER_MODULE = (
+    "triton_kernel_agent.opt_worker_component.profiling.rocm_kernel_profiler"
+)
+
+
+class _Semaphore:
+    def __init__(self, acquired: bool) -> None:
+        self.acquired = acquired
+        self.timeouts: list[int] = []
+        self.released = 0
+
+    def acquire(self, timeout: int) -> bool:
+        self.timeouts.append(timeout)
+        return self.acquired
+
+    def release(self) -> None:
+        self.released += 1
+
+
+def _rocm_profiler(tmp_path, monkeypatch, outcomes, semaphore=None):
+    """A ROCmKernelProfiler whose rocprof runs return or raise ``outcomes`` in turn.
+
+    Returns the profiler, the keyword arguments of each rocprof run, and the
+    attempt numbers it backed off after.
+    """
+    from triton_kernel_agent.opt_worker_component.profiling.rocm_kernel_profiler import (
+        ROCmKernelProfiler,
+    )
+
+    runs: list[dict] = []
+    waits: list[int] = []
+
+    def run(**kwargs):
+        runs.append(kwargs)
+        outcome = outcomes[len(runs) - 1]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        metrics_json = tmp_path / f"metrics_{len(runs)}.json"
+        metrics_json.write_text(json.dumps(outcome))
+        return metrics_json
+
+    monkeypatch.setattr(f"{_PROFILER_MODULE}.profile_triton_kernel_rocm", run)
+    profiler = ROCmKernelProfiler(
+        logger=logging.getLogger("rocm-profiler-test"),
+        artifacts_dir=tmp_path,
+        logs_dir=tmp_path,
+        rocprof_bin_path="/fake/rocprofv3",
+        rocprof_timeout_seconds=123,
+        profiling_semaphore=semaphore,
+    )
+    profiler._wait_with_backoff = waits.append  # type: ignore[method-assign]
+    profiler.wrapper_factory = SimpleNamespace(  # type: ignore[assignment]
+        create_rocprof_wrapper=lambda *_args: tmp_path / "wrap.py"
+    )
+    return profiler, runs, waits
+
+
+def _profile(profiler, tmp_path, round_num=1, max_retries=2):
+    return profiler.profile_kernel(
+        tmp_path / "kernel.py", tmp_path / "problem.py", round_num, max_retries
+    )
+
+
+def test_profile_kernel_returns_and_saves_the_metrics(tmp_path, monkeypatch):
+    profiler, runs, waits = _rocm_profiler(
+        tmp_path, monkeypatch, [{"duration_ms": 1.5}]
+    )
+    result = _profile(profiler, tmp_path, round_num=3)
+
+    assert result.metrics == {"duration_ms": 1.5}
+    assert result.metadata.round_num == 3
+    assert result.metadata.rocprof_bin == "/fake/rocprofv3"
+    assert waits == []
+    assert len(runs) == 1
+    assert runs[0]["out_prefix"] == "rocprof_round_3"
+    assert runs[0]["rocprof_bin"] == "/fake/rocprofv3"
+    assert runs[0]["timeout"] == 123
+    saved = json.loads((tmp_path / "round003_rocprof_metrics.json").read_text())
+    assert saved["metrics"] == {"duration_ms": 1.5}
+
+
+def test_unexpected_profiling_error_is_retried_after_a_backoff(tmp_path, monkeypatch):
+    profiler, runs, waits = _rocm_profiler(
+        tmp_path, monkeypatch, [RuntimeError("boom"), {"duration_ms": 1.0}]
+    )
+    result = _profile(profiler, tmp_path)
+
+    assert result.metrics == {"duration_ms": 1.0}
+    assert len(runs) == 2
+    assert waits == [1]
+
+
+def test_profiling_gives_up_after_the_last_attempt_without_waiting(
+    tmp_path, monkeypatch
+):
+    profiler, runs, waits = _rocm_profiler(
+        tmp_path, monkeypatch, [RuntimeError("one"), RuntimeError("two")]
+    )
+
+    assert _profile(profiler, tmp_path, max_retries=2) is None
+    assert len(runs) == 2
+    assert waits == [1]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(RuntimeError("rocprofv3 died with signal 11"), id="signal"),
+        pytest.param(RuntimeError("Segfault in rocprofv3"), id="segfault"),
+        pytest.param(RuntimeError("terminated by SIGSEGV"), id="sigsegv"),
+        pytest.param(FileNotFoundError("rocprofv3 not found"), id="not-found"),
+    ],
+)
+def test_crash_or_missing_binary_is_not_retried(tmp_path, monkeypatch, error):
+    profiler, runs, waits = _rocm_profiler(tmp_path, monkeypatch, [error])
+
+    assert _profile(profiler, tmp_path, max_retries=3) is None
+    assert len(runs) == 1
+    assert waits == []
+
+
+def test_backoff_doubles_with_each_attempt(tmp_path, monkeypatch):
+    from triton_kernel_agent.opt_worker_component.profiling.rocm_kernel_profiler import (
+        ROCmKernelProfiler,
+    )
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(f"{_PROFILER_MODULE}.time.sleep", sleeps.append)
+    profiler = ROCmKernelProfiler(
+        logger=logging.getLogger("rocm-profiler-test"),
+        artifacts_dir=tmp_path,
+        logs_dir=tmp_path,
+    )
+    for attempt in (1, 2, 3):
+        profiler._wait_with_backoff(attempt)
+
+    assert sleeps == [2, 4, 8]
+
+
+def test_profiling_is_skipped_when_the_semaphore_is_never_acquired(
+    tmp_path, monkeypatch
+):
+    from triton_kernel_agent.opt_worker_component.profiling.rocm_kernel_profiler import (
+        DEFAULT_SEMAPHORE_TIMEOUT_SECONDS,
+    )
+
+    semaphore = _Semaphore(acquired=False)
+    profiler, runs, _waits = _rocm_profiler(
+        tmp_path, monkeypatch, [{"duration_ms": 1.0}], semaphore
+    )
+
+    assert _profile(profiler, tmp_path) is None
+    assert runs == []
+    assert semaphore.timeouts == [DEFAULT_SEMAPHORE_TIMEOUT_SECONDS]
+    assert semaphore.released == 0
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param({"duration_ms": 1.0}, id="success"),
+        pytest.param(FileNotFoundError("rocprofv3 not found"), id="failure"),
+    ],
+)
+def test_acquired_semaphore_is_released_after_profiling(tmp_path, monkeypatch, outcome):
+    semaphore = _Semaphore(acquired=True)
+    profiler, _runs, _waits = _rocm_profiler(
+        tmp_path, monkeypatch, [outcome], semaphore
+    )
+
+    _profile(profiler, tmp_path)
+
+    assert semaphore.released == 1

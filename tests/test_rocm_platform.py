@@ -14,8 +14,10 @@
 
 """ROCm platform wiring that must hold without an AMD GPU."""
 
+import logging
 import os
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -401,3 +403,282 @@ def test_final_profile_runs_on_nvidia_when_sol_profile_failed():
     assert should_profile_final_kernel(rocm, 1, True)
     assert should_profile_final_kernel(rocm, 1, False) is False
     assert should_profile_final_kernel(nvidia, 0, True) is False
+
+
+def _stub_module(monkeypatch, name: str, **attrs) -> ModuleType:
+    module = ModuleType(name)
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    monkeypatch.setitem(sys.modules, name, module)
+    return module
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_verifier_runs_one_unrefined_rocm_verification(
+    tmp_path, monkeypatch, caplog, success
+):
+    from triton_kernel_agent.platform.rocm import ROCmVerifier
+
+    seen: dict = {}
+
+    class FakeWorker:
+        def __init__(self, **kwargs):
+            seen["init"] = kwargs
+
+        def verify_with_refinement(self, **kwargs):
+            seen["verify"] = kwargs
+            return success, "kernel", "E" * 500
+
+    _stub_module(
+        monkeypatch, "triton_kernel_agent.worker", VerificationWorker=FakeWorker
+    )
+    problem = tmp_path / "problem.py"
+    problem.write_text("def problem():\n    return 1\n")
+    verifier = ROCmVerifier(tmp_path / "logs", logging.getLogger("rocm-verifier"))
+
+    with caplog.at_level("INFO", logger="rocm-verifier"):
+        assert verifier.verify("kernel", problem, ["test"]) is success
+
+    verify_dir = tmp_path / "logs" / "initial_verify"
+    assert (verify_dir / "problem.py").read_text() == problem.read_text()
+    assert seen["init"]["target_platform"] == "rocm"
+    assert seen["init"]["worker_id"] == -1
+    assert seen["init"]["workdir"] == verify_dir
+    assert seen["verify"]["test_code"] == ["test"]
+    assert seen["verify"]["problem_description"] == problem.read_text()
+    assert seen["verify"]["max_refine_attempts"] == 0
+    if success:
+        assert "passed correctness verification" in caplog.text
+    else:
+        assert "failed correctness verification: " + "E" * 200 in caplog.text
+        assert "E" * 201 not in caplog.text
+
+
+def _stub_benchmark(monkeypatch, results: dict):
+    built: list[dict] = []
+    kernel_sources: list[str] = []
+
+    class FakeBenchmark:
+        def __init__(self, **kwargs):
+            built.append(kwargs)
+
+        def benchmark_kernel(self, kernel_file, problem_file):
+            kernel_sources.append(kernel_file.read_text(encoding="utf-8"))
+            return results["kernel"]
+
+        def benchmark_pytorch(self, problem_file):
+            return results["reference"]
+
+        def benchmark_pytorch_compile(self, problem_file):
+            return results["compiled"]
+
+    _stub_module(
+        monkeypatch,
+        "triton_kernel_agent.opt_worker_component.benchmarking.benchmark",
+        Benchmark=FakeBenchmark,
+    )
+    return built, kernel_sources
+
+
+def test_benchmarker_times_the_kernel_it_writes_to_artifacts(tmp_path, monkeypatch):
+    from triton_kernel_agent.platform.rocm import ROCmBenchmarker
+
+    results = {"kernel": {"time_ms": 2.5}, "reference": {}, "compiled": {}}
+    built, sources = _stub_benchmark(monkeypatch, results)
+    lock = object()
+    benchmarker = ROCmBenchmarker(
+        tmp_path, logging.getLogger("rocm-bench"), lock, warmup=3, repeat=7
+    )
+
+    assert (
+        benchmarker.benchmark_kernel("def k():\n    pass\n", tmp_path / "p.py") == 2.5
+    )
+
+    assert sources == ["def k():\n    pass\n"]
+    assert (tmp_path / "artifacts" / "initial_kernel.py").is_file()
+    assert built[0]["warmup"] == 3
+    assert built[0]["repeat"] == 7
+    assert built[0]["worker_id"] == -1
+    assert built[0]["benchmark_lock"] is lock
+
+    results["kernel"] = {}
+    assert benchmarker.benchmark_kernel("", tmp_path / "p.py") == float("inf")
+
+
+@pytest.mark.parametrize(
+    "method, key",
+    [
+        ("benchmark_reference", "reference"),
+        ("benchmark_reference_compiled", "compiled"),
+    ],
+)
+def test_benchmarker_reference_times_and_failures(tmp_path, monkeypatch, method, key):
+    from triton_kernel_agent.platform.rocm import ROCmBenchmarker
+
+    results = {
+        "kernel": {},
+        "reference": {"time_ms": 4.0},
+        "compiled": {"time_ms": 3.0},
+    }
+    _stub_benchmark(monkeypatch, results)
+    benchmarker = ROCmBenchmarker(tmp_path, logging.getLogger("rocm-bench"), None)
+
+    assert getattr(benchmarker, method)(tmp_path / "p.py") == results[key]["time_ms"]
+
+    results[key] = {}
+    assert getattr(benchmarker, method)(tmp_path / "p.py") == float("inf")
+
+
+def _stub_bottleneck_analyzer(monkeypatch) -> dict:
+    built: dict = {}
+
+    class FakeAnalyzer:
+        def __init__(self, **kwargs):
+            built.update(kwargs)
+
+        def analyze(self, *args):
+            built["analyze_args"] = args
+            return ["bottleneck"]
+
+    _stub_module(
+        monkeypatch,
+        "triton_kernel_agent.opt_worker_component.prescribing.bottleneck_analyzer",
+        BottleneckAnalyzer=FakeAnalyzer,
+    )
+    _stub_module(
+        monkeypatch,
+        "utils.providers",
+        get_model_provider=lambda model: f"provider:{model}",
+    )
+    monkeypatch.setattr(
+        "triton_kernel_agent.platform.rocm.fit_specs_to_visible_gpu",
+        lambda specs: {**specs, "fitted": True},
+    )
+    return built
+
+
+def test_bottleneck_analyzer_gets_fitted_specs_and_forwards_the_analysis(monkeypatch):
+    from triton_kernel_agent.platform.rocm import ROCmBottleneckAnalyzer
+
+    built = _stub_bottleneck_analyzer(monkeypatch)
+    analyzer = ROCmBottleneckAnalyzer(
+        gpu_name="AMD Instinct MI300X", openai_model="model-x", num_bottlenecks=0
+    )
+
+    assert analyzer.analyze("kernel", {"m": 1}, 2, None) == ["bottleneck"]
+
+    assert built["gpu_specs"]["name"] == "AMD Instinct MI300X"
+    assert built["gpu_specs"]["fitted"] is True
+    assert built["provider"] == "provider:model-x"
+    assert built["model"] == "model-x"
+    assert built["num_bottlenecks"] == 1
+    assert built["analyze_args"] == ("kernel", {"m": 1}, 2, None)
+
+
+def test_bottleneck_analyzer_detects_the_gpu_when_no_name_is_given(monkeypatch):
+    from triton_kernel_agent.platform.rocm import ROCmBottleneckAnalyzer
+
+    built = _stub_bottleneck_analyzer(monkeypatch)
+    monkeypatch.setattr(
+        "triton_kernel_agent.platform.rocm.detect_amd_gpu_name",
+        lambda: "AMD Instinct MI350X",
+    )
+
+    ROCmBottleneckAnalyzer().analyze("kernel", {})
+
+    assert built["gpu_specs"]["name"] == "AMD Instinct MI350X"
+
+
+def test_bottleneck_analyzer_needs_a_gpu_name(monkeypatch):
+    from triton_kernel_agent.platform.rocm import ROCmBottleneckAnalyzer
+
+    _stub_bottleneck_analyzer(monkeypatch)
+    monkeypatch.setattr(
+        "triton_kernel_agent.platform.rocm.detect_amd_gpu_name", lambda: None
+    )
+
+    with pytest.raises(ValueError, match="gpu_name is required"):
+        ROCmBottleneckAnalyzer().analyze("kernel", {})
+
+
+def test_bottleneck_analyzer_runs_without_specs_for_an_unknown_gpu(monkeypatch):
+    from triton_kernel_agent.platform.rocm import ROCmBottleneckAnalyzer
+
+    built = _stub_bottleneck_analyzer(monkeypatch)
+
+    ROCmBottleneckAnalyzer(gpu_name="AMD Instinct MI999").analyze("kernel", {})
+
+    assert built["gpu_specs"] is None
+
+
+@pytest.mark.parametrize("database", [None, Path("/data/rag")])
+def test_rag_prescriber_builds_one_delegate_and_forwards_calls(monkeypatch, database):
+    from triton_kernel_agent.platform.rocm import ROCmRAGPrescriber
+
+    built: list[dict] = []
+
+    class FakeRAG:
+        def __init__(self, **kwargs):
+            built.append(kwargs)
+
+        def retrieve(self, query):
+            return query.upper(), "extra"
+
+        def build_context(self, opt_node, **kwargs):
+            return f"{opt_node}:{sorted(kwargs)}"
+
+    _stub_module(
+        monkeypatch,
+        "triton_kernel_agent.opt_worker_component.prescribing.RAG_based_prescriber",
+        RAGPrescriber=FakeRAG,
+    )
+    prescriber = ROCmRAGPrescriber(database_path=database)
+
+    assert prescriber.retrieve("q") == ("Q", "extra")
+    assert prescriber.build_context("node", top_k=3) == "node:['top_k']"
+
+    assert len(built) == 1
+    assert built[0].get("database_path") == database
+    assert ("database_path" in built[0]) is (database is not None)
+
+
+@pytest.mark.parametrize("timeout", [None, 900])
+def test_profiler_wrapper_builds_one_delegate_and_forwards_retries(
+    tmp_path, monkeypatch, timeout
+):
+    built: list[dict] = []
+    profiled: list[tuple] = []
+
+    class FakeProfiler:
+        def __init__(self, **kwargs):
+            built.append(kwargs)
+
+        def profile_kernel(self, kernel_file, problem_file, round_num, max_retries):
+            profiled.append((round_num, max_retries))
+            return "results"
+
+    monkeypatch.setattr(
+        "triton_kernel_agent.opt_worker_component.profiling.rocm_kernel_profiler."
+        "ROCmKernelProfiler",
+        FakeProfiler,
+    )
+    semaphore = object()
+    wrapper = ROCmKernelProfilerWrapper(
+        log_dir=tmp_path,
+        rocprof_bin_path="/fake/rocprofv3",
+        rocprof_timeout_seconds=timeout,
+        profiling_semaphore=semaphore,
+    )
+
+    assert wrapper.profile_kernel(Path("k.py"), Path("p.py"), 1) == "results"
+    wrapper.profile_kernel(Path("k.py"), Path("p.py"), 2, max_retries=5)
+
+    assert profiled == [(1, 2), (2, 5)]
+    assert len(built) == 1
+    assert built[0]["artifacts_dir"] == tmp_path / "artifacts"
+    assert (tmp_path / "artifacts").is_dir()
+    assert built[0]["logs_dir"] == tmp_path
+    assert built[0]["rocprof_bin_path"] == "/fake/rocprofv3"
+    assert built[0]["profiling_semaphore"] is semaphore
+    assert ("rocprof_timeout_seconds" in built[0]) is (timeout is not None)
+    assert built[0].get("rocprof_timeout_seconds") == timeout

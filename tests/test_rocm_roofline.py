@@ -18,7 +18,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from kernel_perf_agent.kernel_opt.diagnose_prompt.gpu_specs import get_gpu_specs
+from kernel_perf_agent.kernel_opt.diagnose_prompt.gpu_specs import (
+    GPU_SPECS_DATABASE,
+    get_gpu_specs,
+)
+from kernel_perf_agent.kernel_opt.profiler.rocprof_profiler import _valu_flops
 from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import (
     ROCmRooflineAnalyzer,
     ROCmRooflineConfig,
@@ -150,17 +154,15 @@ def test_fp16_valu_is_scored_against_the_fp16_peak():
     assert result.compute_sol_pct == pytest.approx(50.0)
 
 
-@pytest.mark.parametrize(
-    "gpu_name",
-    [
-        "AMD Instinct MI300X",
-        "AMD Instinct MI300A",
-        "AMD Instinct MI350X",
-        "AMD Instinct MI250X",
-        "AMD Instinct MI250",
-        "AMD Instinct MI210",
-    ],
+# gfx908 has none of the VALU FLOP counters, so its Compute SOL is never measured.
+_COUNTER_CAPABLE_ROWS = sorted(
+    name
+    for name, row in GPU_SPECS_DATABASE.items()
+    if name.startswith("AMD") and row.get("gfx_target") != "gfx908"
 )
+
+
+@pytest.mark.parametrize("gpu_name", _COUNTER_CAPABLE_ROWS)
 def test_every_counter_capable_row_has_every_valu_peak(gpu_name):
     specs = get_gpu_specs(gpu_name)
     metrics = {
@@ -471,3 +473,138 @@ def test_memory_only_result_does_not_show_or_use_efficiency():
     assert "Efficiency:" not in section
     assert "Headroom:" not in section
     assert "At Roofline:" not in section
+
+
+@pytest.mark.parametrize("name", ["AMD Instinct MI210", "AMD Instinct MI250X"])
+@pytest.mark.parametrize("packed", [False, True], ids=["unpacked", "packed"])
+@pytest.mark.parametrize("share", [0.5, 1.0])
+def test_fma_counts_give_the_true_share_of_the_unpacked_or_packed_peak(
+    name, packed, share
+):
+    specs = get_gpu_specs(name)
+    # A wave FMA is 64 lanes of 2 FLOPs, and a packed FMA does two per lane.
+    # The counter counts either kind once.
+    peak, flops_per_fma = (
+        (specs["fp32_packed_tflops"], 64 * 2 * 2)
+        if packed
+        else (specs["peak_fp32_tflops"], 64 * 2)
+    )
+    duration_ms = 1.0
+    fma_count = share * peak * 1e9 * duration_ms / flops_per_fma
+    counted = _valu_flops(
+        {
+            "sq_insts_valu_add_f32": 0,
+            "sq_insts_valu_mul_f32": 0,
+            "sq_insts_valu_fma_f32": fma_count,
+        },
+        "fp32",
+    )
+    metrics = with_peak_specs(
+        {"duration_ms": duration_ms, "mfma_util_pct": 0.0, "valu_fp32_flops": counted},
+        specs,
+    )
+
+    result = ROCmRooflineAnalyzer().analyze(ncu_metrics=metrics)
+
+    assert result.compute_sol_pct == pytest.approx(share * 100, rel=0.02)
+
+
+def _sol_result(analyzer, compute_sol_pct):
+    return analyzer.analyze(
+        ncu_metrics={"compute_sol_pct": compute_sol_pct, "memory_sol_pct": 1.0}
+    )
+
+
+@pytest.mark.parametrize("early_stop", [True, False])
+def test_early_stop_halts_only_when_enabled_at_the_roofline(early_stop):
+    analyzer = ROCmRooflineAnalyzer(config=ROCmRooflineConfig(early_stop=early_stop))
+    result = _sol_result(analyzer, 90.0)
+
+    stop, reason = analyzer.should_stop(result)
+
+    assert result.at_roofline is True
+    assert stop is early_stop
+    assert ("At roofline" in reason) is early_stop
+
+
+def test_early_stop_does_not_halt_below_the_threshold():
+    analyzer = ROCmRooflineAnalyzer(config=ROCmRooflineConfig(early_stop=True))
+
+    stop, _reason = analyzer.should_stop(_sol_result(analyzer, 60.0))
+
+    assert stop is False
+
+
+def test_convergence_stops_when_recent_rounds_stop_improving():
+    analyzer = ROCmRooflineAnalyzer(config=ROCmRooflineConfig(convergence_rounds=3))
+
+    outcomes = [analyzer.should_stop(_sol_result(analyzer, v)) for v in (30, 30, 30.05)]
+
+    assert [stop for stop, _ in outcomes] == [False, False, True]
+    assert "Converged" in outcomes[-1][1]
+
+
+def test_convergence_waits_while_efficiency_keeps_improving():
+    analyzer = ROCmRooflineAnalyzer(config=ROCmRooflineConfig(convergence_rounds=3))
+
+    stops = [
+        analyzer.should_stop(_sol_result(analyzer, v))[0] for v in (10, 20, 30, 40)
+    ]
+
+    assert stops == [False, False, False, False]
+
+
+def test_reset_history_restarts_convergence():
+    analyzer = ROCmRooflineAnalyzer(config=ROCmRooflineConfig(convergence_rounds=2))
+    result = _sol_result(analyzer, 30.0)
+
+    assert [analyzer.should_stop(result)[0] for _ in range(2)] == [False, True]
+    analyzer.reset_history()
+    assert [analyzer.should_stop(result)[0] for _ in range(2)] == [False, True]
+
+
+def test_rounds_without_a_measured_compute_sol_do_not_count_toward_convergence():
+    analyzer = ROCmRooflineAnalyzer(config=ROCmRooflineConfig(convergence_rounds=2))
+    unmeasured = analyzer.analyze(
+        ncu_metrics={"valu_utilization_pct": 20.0, "memory_bound_pct": 80.0}
+    )
+
+    assert [analyzer.should_stop(unmeasured)[0] for _ in range(4)] == [False] * 4
+    assert analyzer.should_stop(_sol_result(analyzer, 30.0))[0] is False
+
+
+@pytest.mark.parametrize(
+    "config, early_stop, rounds",
+    [
+        pytest.param(
+            None, False, ROCmRooflineConfig().convergence_rounds, id="default"
+        ),
+        pytest.param({"early_stop": True, "convergence_rounds": 2}, True, 2, id="dict"),
+        pytest.param(
+            ROCmRooflineConfig(early_stop=True, convergence_rounds=4),
+            True,
+            4,
+            id="rocm-config",
+        ),
+        pytest.param(
+            SimpleNamespace(early_stop=True, convergence_rounds=9),
+            False,
+            ROCmRooflineConfig().convergence_rounds,
+            id="foreign-config-ignored",
+        ),
+    ],
+)
+def test_roofline_wrapper_builds_the_rocm_config(config, early_stop, rounds):
+    wrapper = ROCmRooflineAnalyzerWrapper(roofline_config=config)
+
+    assert wrapper.config.early_stop is early_stop
+    assert wrapper.config.convergence_rounds == rounds
+
+
+def test_roofline_wrapper_forwards_should_stop_and_reset_history():
+    wrapper = ROCmRooflineAnalyzerWrapper(roofline_config={"convergence_rounds": 2})
+    result = wrapper.analyze(ncu_metrics=_FLAT_ROCM_METRICS)
+
+    assert [wrapper.should_stop(result)[0] for _ in range(2)] == [False, True]
+    wrapper.reset_history()
+    assert wrapper.should_stop(result)[0] is False

@@ -14,11 +14,15 @@
 
 """ROCm device id to spec row mapping, and spec fitting to the visible GPU."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from kernel_perf_agent.kernel_opt.diagnose_prompt.gpu_specs import get_gpu_specs
+from kernel_perf_agent.kernel_opt.diagnose_prompt.gpu_specs import (
+    GPU_SPECS_DATABASE,
+    get_gpu_specs,
+)
 from kernel_perf_agent.kernel_opt.diagnose_prompt.judger_prompt import _format_gpu_specs
 from kernel_perf_agent.kernel_opt.roofline.rocm_roofline import with_peak_specs
 from triton_kernel_agent.platform_config import get_platform
@@ -117,7 +121,9 @@ def test_detect_amd_gpu_name_propagates_unexpected_errors(monkeypatch):
         rocm.detect_amd_gpu_name()
 
 
-def test_unknown_device_id_asks_for_a_database_row(monkeypatch):
+# 0x74a8 (MI308X HF), 0x75a8 and 0x75b8 (MI350P) have no spec row.
+@pytest.mark.parametrize("device_id", ["0x738e", "0x74a8", "0x75a8", "0x75b8"])
+def test_unknown_device_id_asks_for_a_database_row(monkeypatch, device_id):
     from triton_kernel_agent.platform import rocm
 
     monkeypatch.setattr(
@@ -126,9 +132,9 @@ def test_unknown_device_id_asks_for_a_database_row(monkeypatch):
     monkeypatch.setattr(
         rocm,
         "_run_amd_smi",
-        lambda args: "GPU: 0\n    DEVICE_ID: 0x738e\n",
+        lambda args: f"GPU: 0\n    DEVICE_ID: {device_id}\n",
     )
-    with pytest.raises(ValueError, match="0x738e") as exc:
+    with pytest.raises(ValueError, match=device_id) as exc:
         rocm.detect_amd_gpu_name()
     assert "gpu_specs_database.py" in str(exc.value)
     assert "_CHIP_ID_TO_SKU" in str(exc.value)
@@ -580,3 +586,141 @@ def test_refinement_prompt_includes_rocm_kernel_guidance():
         error_info={"stderr": "", "stdout": ""},
     )
     assert "AMD ROCm-Specific Optimizations" not in cuda_text
+
+
+def _mapped_skus() -> set[str]:
+    from triton_kernel_agent.platform import rocm
+
+    return {
+        *rocm._CHIP_ID_TO_SKU.values(),
+        *rocm._CHIP_AND_CUS_TO_SKU.values(),
+        *rocm._CHIP_AND_REVISION_TO_SKU.values(),
+    }
+
+
+def test_every_mapped_sku_has_a_spec_row():
+    assert _mapped_skus() - set(GPU_SPECS_DATABASE) == set()
+
+
+def test_every_amd_spec_row_is_reachable_from_a_device_id():
+    amd_rows = {name for name in GPU_SPECS_DATABASE if name.startswith("AMD")}
+
+    assert amd_rows - _mapped_skus() == set()
+
+
+@pytest.mark.parametrize(
+    "vram_share, bandwidth_share, changes",
+    [
+        pytest.param(1.5, 1.5, lambda full, bandwidth: {}, id="larger-than-the-row"),
+        pytest.param(
+            1.0,
+            0.5,
+            lambda full, bandwidth: {"peak_memory_bw_gbps": bandwidth},
+            id="lower-bandwidth-only",
+        ),
+        pytest.param(
+            0.5,
+            None,
+            lambda full, bandwidth: {
+                "memory_gb": round(full["memory_gb"] * 0.5),
+                "peak_memory_bw_gbps": None,
+            },
+            id="partition-without-reported-bandwidth",
+        ),
+    ],
+)
+def test_memory_fit_follows_what_amd_smi_reports(
+    monkeypatch, vram_share, bandwidth_share, changes
+):
+    from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
+
+    full = get_gpu_specs("AMD Instinct MI350X")
+    bandwidth = (
+        None
+        if bandwidth_share is None
+        else int(full["peak_memory_bw_gbps"] * bandwidth_share)
+    )
+    _mock_visible_gpu(
+        monkeypatch,
+        "0x75a0",
+        full["cu_count"],
+        vram_mb=int(full["memory_gb"] * 1024 * vram_share),
+        bandwidth=bandwidth,
+    )
+
+    assert ROCmAcceleratorSpecsProvider().get_specs() == {
+        **full,
+        **changes(full, bandwidth),
+    }
+
+
+def test_specs_provider_needs_a_detectable_gpu(monkeypatch):
+    from triton_kernel_agent.platform import rocm
+
+    monkeypatch.setattr(rocm, "detect_amd_gpu_name", lambda: None)
+
+    with pytest.raises(ValueError, match="Could not detect AMD GPU name"):
+        rocm.ROCmAcceleratorSpecsProvider().get_specs()
+
+
+def test_specs_provider_rejects_a_name_missing_from_the_database():
+    from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
+
+    with pytest.raises(ValueError, match="not found in specs database") as exc:
+        ROCmAcceleratorSpecsProvider().get_specs("AMD Instinct MI999")
+
+    assert "AMD Instinct MI300X" in str(exc.value)
+
+
+_RECORDED_AMD_SMI = Path(__file__).parent / "data" / "amd_smi_mi300x"
+
+
+def _use_recorded_amd_smi(monkeypatch):
+    """Serve amd-smi output recorded from an MI300X host (two of its GPUs)."""
+    from triton_kernel_agent.platform import rocm
+
+    for name in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        monkeypatch.delenv(name, raising=False)
+    files = {
+        ("static", "--asic"): "static_asic.txt",
+        ("list", "-e"): "list_e.txt",
+        ("static", "--vram"): "static_vram.txt",
+    }
+
+    def run(args):
+        name = files.get(tuple(args))
+        return (_RECORDED_AMD_SMI / name).read_text() if name else None
+
+    monkeypatch.setattr(rocm, "_run_amd_smi", run)
+
+
+def test_recorded_amd_smi_output_selects_the_mi300x_row(monkeypatch):
+    from triton_kernel_agent.platform import rocm
+
+    _use_recorded_amd_smi(monkeypatch)
+
+    assert rocm.detect_amd_gpu_name() == "AMD Instinct MI300X"
+
+
+def test_recorded_amd_smi_output_is_read_field_by_field(monkeypatch):
+    from triton_kernel_agent.platform import rocm
+
+    _use_recorded_amd_smi(monkeypatch)
+
+    # REV_ID is 0x00 in the recording while CHIP_REV_ID is 0x01.
+    assert rocm._visible_gpu() == rocm._VisibleGpu(
+        chip=0x74A9, revision=0x00, cus=304, vram_mb=196592, bandwidth_gbps=5325
+    )
+
+
+def test_recorded_amd_smi_output_leaves_the_full_device_specs_unchanged(
+    monkeypatch, caplog
+):
+    from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
+
+    _use_recorded_amd_smi(monkeypatch)
+    with caplog.at_level("WARNING"):
+        specs = ROCmAcceleratorSpecsProvider().get_specs()
+
+    assert specs == get_gpu_specs("AMD Instinct MI300X")
+    assert caplog.text == ""

@@ -682,65 +682,7 @@ def _parse_pmc_csv(csv_path: Path, kernel_name: str) -> dict[str, Any]:
                 last[name] = (rank, value)
         return {name: value for name, (_rank, value) in last.items()}
 
-    # rocprof v2 PMC CSV columns: Index, KernelName, gpu-id, queue-id,
-    # queue-index, pid, tid, grd, wgr, lds, scr, arch_vgpr, accum_vgpr,
-    # sgpr, wave_size, sig, obj, <counter1>, <counter2>, ...
-    # Aggregate all rows by summing numeric counter columns
-    if chosen is not None:
-        best_rank = -1.0
-        best_index = -1
-        for index, row in enumerate(rows):
-            rank = _pmc_dispatch_rank(row, index)
-            if rank >= best_rank:
-                best_rank = rank
-                best_index = index
-        rows = [rows[best_index]] if best_index >= 0 else []
-
-    aggregated: dict[str, float] = {}
-    counter_cols = [
-        k
-        for k in rows[0]
-        if k
-        not in (
-            "Index",
-            "KernelName",
-            "Kernel_Name",
-            "gpu-id",
-            "GPU_ID",
-            "queue-id",
-            "Queue_ID",
-            "queue-index",
-            "Queue_Index",
-            "pid",
-            "PID",
-            "tid",
-            "TID",
-            "Dispatch_ID",
-            "Dispatch_Id",
-            "Grid_Size",
-            "Workgroup_Size",
-            "LDS_Per_Workgroup",
-            "Scratch_Per_Workitem",
-            "Arch_VGPR",
-            "Accum_VGPR",
-            "SGPR",
-            "Wave_Size",
-            "Start_Timestamp",
-            "End_Timestamp",
-            "Correlation_ID",
-            "sig",
-            "obj",
-        )
-    ]
-
-    for row in rows:
-        for col in counter_cols:
-            try:
-                aggregated[col] = aggregated.get(col, 0.0) + float(row[col])
-            except (ValueError, TypeError, KeyError):
-                pass
-
-    return aggregated
+    return {}
 
 
 def _valu_flops(raw: dict[str, Any], dtype: str) -> float | None:
@@ -875,17 +817,3 @@ def load_rocm_metrics(json_path: Path) -> dict[str, Any]:
     if not json_path.exists():
         raise FileNotFoundError(f"ROCm metrics JSON not found: {json_path}")
     return json.loads(json_path.read_text())
-
-
-def metrics_to_prompt_rocm(metrics: dict[str, Any]) -> str:
-    """Convert ROCm metrics dict to a JSON string for LLM prompts.
-
-    Args:
-        metrics: Metrics dictionary from :func:`load_rocm_metrics`.
-
-    Returns:
-        JSON string (drops internal ``_raw_counters`` key for brevity).
-    """
-    # Exclude raw counter dump from LLM context (too verbose)
-    filtered = {k: v for k, v in metrics.items() if k != "_raw_counters"}
-    return json.dumps(filtered, indent=2)
