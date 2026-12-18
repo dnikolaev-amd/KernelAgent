@@ -64,6 +64,9 @@ class ROCmWrapperFactory:
         if not problem_file.exists():
             raise FileNotFoundError(f"Problem file not found: {problem_file}")
 
+        kernel_file = kernel_file.resolve()
+        problem_file = problem_file.resolve()
+
         output_dir.mkdir(parents=True, exist_ok=True)
 
         wrapper_file = output_dir / "rocprof_wrapper.py"

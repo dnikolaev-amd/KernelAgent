@@ -158,6 +158,50 @@ def _amd_smi_hip_ids() -> list[int] | None:
     return []
 
 
+def _filter_supported_rocm_ids(ids: list[int]) -> list[int]:
+    """Drop AMD HIP ids whose device id has no spec row, with a warning."""
+    if not ids:
+        return ids
+    from triton_kernel_agent.platform.rocm import (
+        _amd_smi_cu_count,
+        _amd_smi_device_id,
+        _amd_smi_revision,
+        _find_amd_smi,
+        _sku_for_chip,
+    )
+
+    amd_smi = _find_amd_smi()
+    if not amd_smi:
+        return ids
+    asic = _query_smi([amd_smi, "static", "--asic"])
+    if not asic:
+        return ids
+    listed = _query_smi([amd_smi, "list", "-e"]) or _query_smi([amd_smi, "list"]) or ""
+    supported: list[int] = []
+    for hip_id in ids:
+        chip = _amd_smi_device_id(listed, asic, hip_id)
+        if chip is None:
+            supported.append(hip_id)
+            continue
+        revision = _amd_smi_revision(listed, asic, hip_id)
+        if (
+            _sku_for_chip(chip, _amd_smi_cu_count(listed, asic, hip_id), revision)
+            is None
+        ):
+            shown = f"0x{chip:04x}"
+            if revision is not None:
+                shown += f" revision 0x{revision:02x}"
+            logger.warning(
+                "Skipping AMD GPU %d (device id %s): no spec row in "
+                "gpu_specs_database.py",
+                hip_id,
+                shown,
+            )
+            continue
+        supported.append(hip_id)
+    return supported
+
+
 def _cuda_visible_ids() -> list[int] | None:
     """Indexes from ``CUDA_VISIBLE_DEVICES``.
 
@@ -265,7 +309,7 @@ def _select_gpus(requested: str | None = None) -> tuple[str, list[int]]:
             if requested != "rocm" and nvidia_ids:
                 return "nvidia", nvidia_ids
             cuda_ids = None
-        ids = visible_hip_ids(hip_ids, cuda_mask=cuda_ids)
+        ids = _filter_supported_rocm_ids(visible_hip_ids(hip_ids, cuda_mask=cuda_ids))
         # A ROCm mask that selects nothing is the user's choice of ROCm. Do
         # not fall back to NVIDIA.
         if ids or cuda_ids is not None or rocm_names:

@@ -308,7 +308,9 @@ def test_partition_memory_with_full_reported_bandwidth_leaves_memory_sol_unmeasu
     assert "peak_memory_bw_gbps" not in with_peak_specs({}, specs)
 
 
-def test_partition_uses_the_lower_bandwidth_amd_smi_reports(monkeypatch, caplog):
+def test_partition_memory_keeps_the_spec_bandwidth_when_amd_smi_reports_less(
+    monkeypatch, caplog
+):
     from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
 
     _mock_visible_gpu(monkeypatch, "0x75b0", 128, vram_mb=147456, bandwidth=4000)
@@ -316,8 +318,24 @@ def test_partition_uses_the_lower_bandwidth_amd_smi_reports(monkeypatch, caplog)
         specs = ROCmAcceleratorSpecsProvider().get_specs()
 
     assert specs["memory_gb"] == 144
-    assert specs["peak_memory_bw_gbps"] == 4000
+    assert (
+        specs["peak_memory_bw_gbps"]
+        == get_gpu_specs("AMD Instinct MI350X")["peak_memory_bw_gbps"]
+    )
     assert "4000 GB/s peak memory bandwidth" in caplog.text
+    assert "Keeping the spec row value" in caplog.text
+
+
+def test_bandwidth_only_shortfall_logs_and_keeps_spec_peak(monkeypatch, caplog):
+    from triton_kernel_agent.platform.rocm import ROCmAcceleratorSpecsProvider
+
+    _mock_visible_gpu(monkeypatch, "0x74a1", 304, vram_mb=196608, bandwidth=4000)
+    with caplog.at_level("WARNING"):
+        specs = ROCmAcceleratorSpecsProvider().get_specs()
+
+    assert specs == get_gpu_specs("AMD Instinct MI300X")
+    assert "4000 GB/s peak memory bandwidth" in caplog.text
+    assert "Keeping the spec row value" in caplog.text
 
 
 def test_full_device_memory_within_rounding_is_unchanged(monkeypatch, caplog):
@@ -615,7 +633,7 @@ def test_every_amd_spec_row_is_reachable_from_a_device_id():
         pytest.param(
             1.0,
             0.5,
-            lambda full, bandwidth: {"peak_memory_bw_gbps": bandwidth},
+            lambda full, bandwidth: {},
             id="lower-bandwidth-only",
         ),
         pytest.param(
@@ -626,6 +644,12 @@ def test_every_amd_spec_row_is_reachable_from_a_device_id():
                 "peak_memory_bw_gbps": None,
             },
             id="partition-without-reported-bandwidth",
+        ),
+        pytest.param(
+            0.5,
+            0.5,
+            lambda full, bandwidth: {"memory_gb": round(full["memory_gb"] * 0.5)},
+            id="partition-with-lower-bandwidth",
         ),
     ],
 )

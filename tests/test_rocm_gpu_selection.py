@@ -28,6 +28,38 @@ def _hide_rocm_masks(monkeypatch) -> None:
     monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
 
 
+def test_select_gpus_skips_amd_devices_without_spec_row(monkeypatch, caplog):
+    import logging
+
+    from triton_kernel_agent.opt_manager import _select_gpus
+
+    list_out = "GPU: 0\n    HIP_ID: 0\nGPU: 1\n    HIP_ID: 1\n"
+    asic_out = (
+        "GPU: 0\n    ASIC:\n        DEVICE_ID: 0x164e\n        NUM_COMPUTE_UNITS: 2\n"
+        "GPU: 1\n    ASIC:\n        DEVICE_ID: 0x74a1\n        NUM_COMPUTE_UNITS: 304\n"
+    )
+
+    def query(argv):
+        if argv[0] == "nvidia-smi":
+            return None
+        if argv[1:] == ["list", "-e"]:
+            return list_out
+        if argv[1:] == ["static", "--asic"]:
+            return asic_out
+        return None
+
+    monkeypatch.setattr(
+        "triton_kernel_agent.platform.rocm._find_amd_smi", lambda: "/usr/bin/amd-smi"
+    )
+    monkeypatch.setattr("triton_kernel_agent.opt_manager._query_smi", query)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    _hide_rocm_masks(monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger="triton_kernel_agent.opt_manager"):
+        assert _select_gpus("rocm") == ("rocm", [1])
+    assert "Skipping AMD GPU 0 (device id 0x164e)" in caplog.text
+
+
 def test_hip_visible_devices_is_ignored_with_a_warning_without_amd(monkeypatch, caplog):
     import logging
 
@@ -218,7 +250,7 @@ def mixed_node(monkeypatch):
         pytest.param(
             {"HIP_VISIBLE_DEVICES": "4"},
             [4],
-            ["nvidia-smi", "amd-smi"],
+            ["nvidia-smi", "amd-smi", "amd-smi"],
             id="listed-hip-id-selects-amd",
         ),
         pytest.param(

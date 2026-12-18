@@ -351,12 +351,60 @@ def test_compute_pass_counters_reach_the_merged_csv(tmp_path):
     assert "MfmaUtil,3" in merged.read_text()
 
 
-def test_compute_pass_timeout_is_not_skipped(tmp_path):
-    started = time.monotonic()
+def test_rocprof_wrapper_resolves_relative_paths(tmp_path, monkeypatch):
+    import logging
+
+    from triton_kernel_agent.opt_worker_component.profiling.rocprof_wrapper_factory import (
+        ROCmWrapperFactory,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    sub = Path("sub")
+    sub.mkdir()
+    kernel = sub / "my_kernel.py"
+    problem = sub / "my_problem.py"
+    kernel.write_text("def kernel_function(): pass\n")
+    problem.write_text("def get_inputs(): return []\n")
+
+    wrapper = ROCmWrapperFactory(logging.getLogger("test")).create_rocprof_wrapper(
+        kernel_file=kernel,
+        problem_file=problem,
+        output_dir=Path("out"),
+    )
+    content = wrapper.read_text()
+    assert repr(str(kernel.resolve().parent)) in content
+    assert repr(str(problem.resolve().parent)) in content
+
+
+def test_compute_pass_timeout_is_not_skipped(tmp_path, monkeypatch):
+    compute_pass_ran = False
+
+    def fake_run(cmd, *args, **kwargs):
+        nonlocal compute_pass_ran
+        out = Path(cmd[cmd.index("-o") + 1])
+        text = Path(cmd[cmd.index("-i") + 1]).read_text()
+        if "MfmaUtil" in text:
+            compute_pass_ran = True
+            raise subprocess.TimeoutExpired(cmd, 1)
+        dest = out.with_name(out.name + "_counter_collection.csv")
+        dest.write_text("Counter_Name,Counter_Value\nSQ_WAVES,1\n")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(
+        "kernel_perf_agent.kernel_opt.profiler.rocprof_profiler.subprocess.run",
+        fake_run,
+    )
     with pytest.raises(subprocess.TimeoutExpired):
-        _run_pmc_passes_with_compute_script(tmp_path, "    time.sleep(30)\n", timeout=1)
-    assert (tmp_path / "compute_pass_ran").is_file()
-    assert time.monotonic() - started < 15
+        _run_rocprofv3_pmc_passes(
+            rocprof_bin=tmp_path / "rocprofv3",
+            benchmark_script=tmp_path / "bench.py",
+            workdir=tmp_path,
+            out_csv=tmp_path / "pmc.csv",
+            python_executable=sys.executable,
+            env={},
+            timeout=30,
+        )
+    assert compute_pass_ran
 
 
 def test_l2_hit_rate_and_vmem_share_come_from_counters(tmp_path):

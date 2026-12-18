@@ -398,7 +398,7 @@ _CU_SCALED_PEAK_KEYS = (
     "fp32_packed_tflops",
 )
 
-# A reported memory size or bandwidth below this share of the row is a partition.
+# A reported memory size or bandwidth below this share of the row is a shortfall.
 _PARTITION_SHARE = 0.95
 
 
@@ -439,28 +439,27 @@ def _fit_memory_to_gpu(specs: dict[str, Any], gpu: _VisibleGpu) -> dict[str, Any
         return specs
 
     fitted = dict(specs)
-    if low_memory:
-        fitted["memory_gb"] = round(reported_gb)
     if low_bandwidth:
-        fitted["peak_memory_bw_gbps"] = gpu.bandwidth_gbps
         logger.warning(
             "%s reports %d GB/s peak memory bandwidth, the spec row has %d. "
-            "The reported value is used.",
+            "Keeping the spec row value.",
             specs["name"],
             gpu.bandwidth_gbps,
             peak_bw,
         )
-    else:
-        fitted["peak_memory_bw_gbps"] = None
-        logger.warning(
-            "%s reports %d GB of memory, the spec row has %d (virtual function "
-            "or memory partition), and amd-smi reports the full-device "
-            "bandwidth. The bandwidth share of this device is unknown, so "
-            "memory SOL is not measured.",
-            specs["name"],
-            round(reported_gb),
-            memory_gb,
-        )
+    if low_memory:
+        fitted["memory_gb"] = round(reported_gb)
+        if not low_bandwidth:
+            fitted["peak_memory_bw_gbps"] = None
+            logger.warning(
+                "%s reports %d GB of memory, the spec row has %d (virtual "
+                "function or memory partition), and amd-smi reports the "
+                "full-device bandwidth. The bandwidth share of this device is "
+                "unknown, so memory SOL is not measured.",
+                specs["name"],
+                round(reported_gb),
+                memory_gb,
+            )
     return fitted
 
 
@@ -470,10 +469,10 @@ def fit_specs_to_visible_gpu(specs: dict[str, Any]) -> dict[str, Any]:
     A virtual function or a compute partition exposes fewer CUs than the full
     device, so compute peaks scale with the CU count. Its memory share is not
     proportional to that, so memory comes from what ``amd-smi`` reports:
-    a smaller VRAM size replaces ``memory_gb``, and a lower bandwidth replaces
-    the row's peak. When the VRAM is smaller but the reported bandwidth is the
-    full-device value, the share is unknown and ``peak_memory_bw_gbps`` is
-    ``None``, which leaves memory SOL unmeasured.
+    a smaller VRAM size replaces ``memory_gb``. A lower reported bandwidth is
+    logged and the row's peak is kept. When the VRAM is smaller but the
+    reported bandwidth is the full-device value, the share is unknown and
+    ``peak_memory_bw_gbps`` is ``None``, which leaves memory SOL unmeasured.
 
     Specs are returned unchanged when no GPU is visible, when it is not the
     row's SKU, or when it reports at least the row's CUs and memory.
